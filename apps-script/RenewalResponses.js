@@ -127,7 +127,8 @@ function renewalReviewPage_(token, message, error) {
       'Decisions saved to Lease Tracker. Summary delivery needs checking; please contact the leasing team.') : '';
     return HtmlService.createHtmlOutput(renewalPageHtml_({label:r[2], rows:rows, token:token,
       action:renewalWebUrl_(), closed:closed, message:message || savedMessage, error:!!error,
-      preview:false, test:!!r[6]})).setTitle('Review lease renewals · Westmarq').addMetaTag('viewport', 'width=device-width, initial-scale=1');
+      preview:false, test:!!r[6], senderAuthorized:renewalOwnerReady_(),
+      senderLastRun:PropertiesService.getScriptProperties().getProperty('RENEWAL_OWNER_LAST_RUN') || ''})).setTitle('Review lease renewals · Westmarq').addMetaTag('viewport', 'width=device-width, initial-scale=1');
   } catch (err) { return renewalReviewError_(err.message); }
 }
 
@@ -147,16 +148,35 @@ function renewalValidatedAnswers_(batch, params) {
   });
 }
 
-/** POST only, scoped to one emailed batch. Replays never write or email twice. */
+/** Legacy POST links retain compatibility; new pages save without navigating away. */
 function submitRenewalReview_(params) {
+  try {
+    var receipt = saveRenewalReview(params);
+    return renewalReviewPage_(params.token, receipt.message, !receipt.saved && !receipt.test);
+  } catch (err) { return renewalReviewPage_(params.token, err.message, true); }
+}
+
+function renewalSaveReceipt_(batch) {
+  var r = batch.record, state = r[10];
+  var message = 'Decisions saved to Lease Tracker. ' + (state === 'SENT' ?
+    'The summary was emailed to Jacob and Tzipora.' : state === 'QUEUED' ?
+    'The summary is queued for Tzipora to send, usually within one minute.' :
+    'The summary email needs checking. Your decisions are saved; contact the leasing team.');
+  return {saved:true, batchId:String(r[0]), count:batch.rows.length, summaryState:String(state), message:message};
+}
+
+/** Public RPC is authorized only by the scoped, expiring emailed review token. */
+function saveRenewalReview(params) {
   var lock = LockService.getScriptLock(); lock.waitLock(30000);
   try {
     var batch = findRenewalReview_(params.token), record = batch.record;
-    if (record[7] === 'SUBMITTED') return renewalReviewPage_(params.token);
+    if (record[7] === 'SUBMITTED') return renewalSaveReceipt_(batch);
     var answers = renewalValidatedAnswers_(batch, params);
     if (record[6]) {
-      return renewalReviewPage_(params.token, 'Test review validated. No tracker data was changed and no summary was emailed.', false);
+      return {saved:false, test:true, message:'Test review validated. No tracker data was changed and no summary was emailed.'};
     }
+    if (record[7] === 'SAVING' && record[9] !== JSON.stringify(answers))
+      throw new Error('An interrupted save exists. Reload this link to recover the original answers before retrying.');
     var current = renewalCandidates_({target:record[1]}), live = {};
     current.forEach(function (r) { live[renewalLeaseKey_(r)] = r; });
     var sheet = renewalSS_().getSheetByName(TAB.tracker), tracker = trackerRows_(sheet), stamp = new Date();
@@ -170,21 +190,35 @@ function submitRenewalReview_(params) {
       if (row && String(row[24]) === record[0]) return; // Recover a previous interrupted write without overwriting it.
       if (JSON.stringify(before) !== JSON.stringify(batch.rows[i].base)) throw new Error(answer.unit + ': a renewal decision changed since this review was sent. Ask for a refreshed review.');
     });
-    answers.forEach(function (answer) {
-      var matches = renewalTrackerMatches_(tracker, answer), row;
-      if (matches.length) row = tracker[matches[0]];
-      else {
-        row = blankTrackerRow_(); row[C.status] = 'Renewal due'; row[C.unit] = answer.unit;
-        row[C.oldEnd] = asDate_(answer.end); row[C.owner] = answer.owner; tracker.push(row);
-      }
-      row[21] = answer.decision; row[22] = answer.amount; row[23] = stamp; row[24] = record[0];
-    });
-    writeTrackerRows_(sheet, tracker);
+    // Journal answers first so an interrupted write can resume with exactly the same decisions.
+    record[7] = 'SAVING'; record[8] = stamp.toISOString(); record[9] = JSON.stringify(answers);
+    batch.sheet.getRange(batch.index, 1, 1, record.length).setValues([record]);
     SpreadsheetApp.flush();
+    answers.forEach(function (answer) {
+      var matches = renewalTrackerMatches_(tracker, answer), index;
+      if (matches.length) index = matches[0];
+      else {
+        var row = blankTrackerRow_(); row[C.status] = 'Renewal due'; row[C.unit] = answer.unit;
+        row[C.oldEnd] = asDate_(answer.end); row[C.owner] = answer.owner;
+        index = tracker.length; tracker.push(row);
+        sheet.getRange(index + 2, 1, 1, row.length).setValues([row]);
+      }
+      var response = [answer.decision, answer.amount, stamp, record[0]];
+      sheet.getRange(index + 2, 22, 1, 4).setValues([response]);
+      tracker[index] = tracker[index].slice();
+      response.forEach(function (v, i) { tracker[index][21 + i] = v; });
+    });
+    SpreadsheetApp.flush();
+    var persisted = trackerRows_(sheet);
+    answers.forEach(function (answer) {
+      var matches = renewalTrackerMatches_(persisted, answer), row = matches.length === 1 ? persisted[matches[0]] : null;
+      if (!row || row[21] !== answer.decision || String(row[22]) !== String(answer.amount) || row[24] !== record[0])
+        throw new Error('Save could not be verified for ' + answer.unit + '. Your answers are retained; please retry.');
+    });
     record[7] = 'SUBMITTED'; record[8] = stamp.toISOString(); record[9] = JSON.stringify(answers); record[10] = renewalOwnerReady_() ? 'QUEUED' : 'SENDING';
     batch.sheet.getRange(batch.index, 1, 1, record.length).setValues([record]);
     SpreadsheetApp.flush();
-    if (record[10] === 'QUEUED') return renewalReviewPage_(params.token);
+    if (record[10] === 'QUEUED') return renewalSaveReceipt_(batch);
     try {
       var summary = renewalResponseSummary_(record[2], answers);
       // No CC/BCC and no owner/session-derived recipients.
@@ -192,11 +226,15 @@ function submitRenewalReview_(params) {
       batch.sheet.getRange(batch.index, 11).setValue('SENT');
     } catch (err) {
       batch.sheet.getRange(batch.index, 11).setValue('NEEDS REVIEW');
-      return renewalReviewPage_(params.token, 'Decisions saved to Lease Tracker, but the summary email could not be confirmed. Please contact the leasing team.', true);
+      record[10] = 'NEEDS REVIEW';
+      console.error('Renewal summary failed for batch ' + record[0] + ': ' + String(err.stack || err));
+      return renewalSaveReceipt_(batch);
     }
-    return renewalReviewPage_(params.token);
+    record[10] = 'SENT';
+    return renewalSaveReceipt_(batch);
   } catch (err) {
-    return renewalReviewPage_(params.token, err.message, true);
+    console.error('Renewal save failed: ' + String(err.stack || err));
+    throw err;
   } finally { lock.releaseLock(); }
 }
 

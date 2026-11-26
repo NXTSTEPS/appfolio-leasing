@@ -13,7 +13,7 @@ const header=el('header');header.append(el('div','brand','WESTMARQ  /  LEASING')
 const article=el('article');root.append(article);
 article.append(el('p','intro','For each property, choose whether to offer a renewal. If yes, enter the new monthly rent.'));
 article.append(el('div','notice','Save once when you’re finished. Your decisions will update Lease Tracker, and a summary will go to Jacob and Tzipora.'));
-const form=el('form');form.method='post';form.action=model.action||'';form.target='_top';
+const form=el('form');
 for(const [name,value] of Object.entries({action:'renewal-submit',token:model.token||''})){const input=el('input');input.type='hidden';input.name=name;input.value=value;form.append(input);}
 article.append(form);let lastOwner=null,section;
 model.rows.forEach((r,i)=>{
@@ -25,8 +25,29 @@ model.rows.forEach((r,i)=>{
  input.required=r.decision==='Yes'&&!model.closed;section.append(row);
 });
 const foot=el('div','foot');foot.append(el('p','','Writes the renewal decision and rent to the tracker. Summary recipients: Jacob & Tzipora.'));const button=el('button','','Save decisions & email summary');button.type='submit';button.disabled=!!model.closed;foot.append(button);form.append(foot);
-if(model.message){article.append(el('div','status'+(model.error?' error':''),model.message));}
-if(model.preview)form.addEventListener('submit',e=>{e.preventDefault();article.append(el('div','status','Preview only — nothing was saved or emailed.'));});
-else form.addEventListener('submit',()=>{button.disabled=true;button.textContent='Saving decisions…';});
+const status=el('div','status');status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.tabIndex=-1;status.hidden=!model.message;status.textContent=model.message||'';if(model.error)status.classList.add('error');article.append(status);
+function showStatus(message,error){status.hidden=false;status.textContent=message;status.className='status'+(error?' error':'');status.focus();}
+let saving=false;
+form.addEventListener('submit',e=>{
+ e.preventDefault();
+ if(saving||model.closed)return;
+ if(model.preview){showStatus('Preview only - nothing was saved or emailed.',false);return;}
+ const params=Object.fromEntries(new FormData(form).entries());
+ saving=true;form.inert=true;button.disabled=true;button.textContent='Saving decisions…';form.setAttribute('aria-busy','true');
+ showStatus('Saving your decisions. Please keep this page open until confirmation appears.',false);
+ const timer=setTimeout(()=>showStatus('Still waiting for confirmation. Keep this page open. If your connection failed, reopen this same review link to check whether it saved.',false),45000);
+ function finish(){clearTimeout(timer);saving=false;form.inert=false;form.removeAttribute('aria-busy');}
+ function failure(err){finish();button.disabled=false;button.textContent='Retry save & email summary';showStatus((err&&err.message?err.message:'The save could not be confirmed.')+' Your entries are still here. Please retry.',true);}
+ try{
+  google.script.run.withSuccessHandler(receipt=>{
+   finish();
+   if(!receipt||(!receipt.saved&&!receipt.test)){failure({message:'The server did not confirm a save.'});return;}
+   model.closed=!!receipt.saved;
+   button.disabled=!!receipt.saved;button.textContent=receipt.saved?'Decisions saved':'Validate test again';
+   if(receipt.saved)form.querySelectorAll('input').forEach(input=>input.disabled=true);
+   showStatus(receipt.message,receipt.summaryState==='NEEDS REVIEW');
+  }).withFailureHandler(failure).saveRenewalReview(params);
+ }catch(err){failure(err);}
+});
 root.append(el('p','caption','Leasing Tracker · Renewal review'+(model.closed?' · Submitted':' · Keep this review link within your team')));
 </script></body></html>

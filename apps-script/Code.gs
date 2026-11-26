@@ -17,7 +17,7 @@
  * Install: apps-script/README.md. Version history: see VERSION below.
  */
 
-var VERSION = '2.7.0';  // Monthly renewals and scoped renewal review responses
+var VERSION = '2.7.1';  // Monthly renewals and scoped renewal review responses
 var AI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';   // used when the chosen model is overloaded
 // One run (a sync or a menu click) is one script execution, so these reset every time.
 var RUN_STARTED_ = Date.now();

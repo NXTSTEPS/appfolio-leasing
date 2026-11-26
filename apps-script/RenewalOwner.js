@@ -97,8 +97,9 @@ function processOwnerRenewalMail() {
       var msg = renewalResponseSummary_(summary.label, summary.answers);
       GmailApp.sendEmail(RENEWAL_TO.join(','), msg.subject, msg.body, renewalOwnerMailOptions_(msg.html));
       summary.sheet.getRange(summary.row, 11).setValue('SENT');
-    } catch (err) { summary.sheet.getRange(summary.row, 11).setValue('NEEDS REVIEW'); }
+    } catch (err) { summary.sheet.getRange(summary.row, 11).setValue('NEEDS REVIEW'); console.error('Renewal summary failed: ' + String(err.stack || err)); }
   }
+  PropertiesService.getScriptProperties().setProperty('RENEWAL_OWNER_LAST_RUN', new Date().toISOString());
 }
 
 function claimOwnerRenewalRequest_() {

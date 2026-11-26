@@ -54,6 +54,7 @@ let activeSheet = null;
 const ss = {
   getSheetByName: (n) => sheets[n] || null,
   insertSheet: (n) => (sheets[n] = new FakeSheet(n)),
+  getId: () => '1C-MwG7RLXeIjPb1-Z1FkXMmsJBQb8c1CMC4jHdnfoI4',
   getName: () => 'Test Sheet', getUrl: () => 'https://docs.google.com/spreadsheets/d/test',
 };
 const sent = [];
@@ -99,6 +100,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 vm.runInContext(readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8'), ctx);
+vm.runInContext(readFileSync(new URL('../apps-script/RenewalResponses.js', import.meta.url), 'utf8'), ctx);
 
 const day = (offset) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + offset); return d; };
 const iso = (offset) => ctx.Utilities.formatDate(day(offset), '', 'yyyy-MM-dd');
