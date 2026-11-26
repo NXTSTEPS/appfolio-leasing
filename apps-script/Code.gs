@@ -17,7 +17,7 @@
  * Install: apps-script/README.md. Version history: see VERSION below.
  */
 
-var VERSION = '2.3.3';
+var VERSION = '2.7.0';  // Monthly renewals and scoped renewal review responses
 var AI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';   // used when the chosen model is overloaded
 // One run (a sync or a menu click) is one script execution, so these reset every time.
 var RUN_STARTED_ = Date.now();
@@ -27,6 +27,8 @@ var aiDown_ = '';            // set once Gemini hangs or is overloaded; the rest
 // ================================================================ menu
 
 function onOpen() {
+  renewalRequireBound_();
+  renewalMenu_();
   var ui = SpreadsheetApp.getUi();
   ui.createMenu('AppFolio Tools')
     .addItem('1. Set up this spreadsheet', 'setup')
@@ -38,6 +40,13 @@ function onOpen() {
     .addItem('Email me a sample reminder for the selected row', 'sampleReminder')
     .addItem('Send leasing summary now', 'sendSummary')
     .addItem('Save Gemini API key (AI wording)', 'promptGeminiKey')
+    .addSeparator()
+    .addSubMenu(ui.createMenu('Bills')
+      .addItem('Approve selected request', 'approveSelectedBill')
+      .addItem('Reject selected request', 'rejectSelectedBill')
+      .addItem('Copy selected request to a new row', 'duplicateSelectedBill')
+      .addItem('Check bill emails now', 'checkBillEmails')
+      .addItem('Save Gemini API key (optional)', 'promptGeminiKey'))
     .addSeparator()
     .addItem('Turn on automation', 'installTriggers')
     .addItem('Turn off automation', 'removeTriggers')
@@ -53,10 +62,18 @@ var TAB = {
   settings: 'Settings',
   tracker: 'Lease Tracker',
   log: 'Reminder Log',
+  bills: 'Bill Requests',
+  moveouts: 'Move-outs',
   bridgeLog: 'Bridge Log',
   tenants: 'Data: Tenants',
   vacancies: 'Data: Vacancies',
   applications: 'Data: Applications',
+  delinquency: 'Data: Delinquency',
+  leases: 'Data: Leases',
+  vendors: 'Lists: Vendors',
+  properties: 'Lists: Properties',
+  gl: 'Lists: GL Accounts',
+  categories: 'Lists: Cost Categories'
 };
 
 // [name, default, help]. A row whose name starts with "##" is a section heading.
@@ -77,19 +94,37 @@ var DEFAULT_SETTINGS = [
   ['Escalate after (days)', '14', 'Marked OVERDUE in the summary'],
   ['Stale after (days)', '60', 'Older unsigned leases are never emailed automatically: confirm or cancel them in AppFolio'],
   ['Leases ending within (days)', '90', 'Added to the tracker as Renewal due'],
+  ['Rent increase every (months)', '12', 'Month-to-month rows: Increase due = Last rent increase + this many months'],
+  ['Increase heads-up (days)', '30', 'Month-to-month increases due within this many days are listed in the leasing summary'],
   ['Reminder subject', 'Reminder: your lease for {unit} is waiting for your signature', '{unit} is replaced with the address'],
   ['Reminder subject (Spanish)', 'Recordatorio: su contrato de arrendamiento de {unit} está esperando su firma', 'Used for Lease Tracker rows whose Language is Spanish'],
-  ['Reminders signed by', '', 'Your first name, e.g. Dana. Reminder emails and texts are signed with it and the company name'],
+  ['Reminders signed by', '', 'Your first name, e.g. Tzipora. Reminder emails and texts are signed with it and the company name'],
   ['AI reminder wording', 'YES', 'YES = Gemini writes each reminder email and text so they read personally (needs AppFolio Tools > Save Gemini API key). Falls back to the standard wording if Gemini is unavailable'],
   ['AI model', 'gemini-3.5-flash', 'Gemini model name. gemini-3.5-flash is reliable on free keys (Nov 2026); 3.8-flash often answers 503 or hangs. If this one is busy, gemini-3.5-flash-lite is tried'],
+  ['## Delinquency', '', ''],
+  ['Delinquency emails', '', 'Get the daily balances-over-threshold report'],
+  ['Delinquency threshold ($)', '500', 'Used by the leasing summary. The PC bridge has its own threshold in company.json'],
+  ['## Move-outs', '', ''],
+  ['Move-out alert emails', '', 'Get an email when a tenant move-out starts'],
+  ['Ledger review to', '', 'Gets the tenant ledger PDF 45 days after move-out'],
+  ['Ledger review CC', '', 'Optional'],
+  ['## Bills', '', ''],
+  ['Bill approvers', '', 'Google accounts allowed to approve bills (must match approvers in company.json on the PC)'],
+  ['Bill notification emails', '', 'Told about new requests, posted bills, payments and problems'],
+  ['Bill email search', '', 'Gmail search for incoming bills/receipts, e.g. to:bills@yourcompany.com newer_than:7d. Blank = off'],
+  ['Reimbursement payee', '', 'For reimbursements: the AppFolio vendor that is paid back (exact text from Lists: Vendors, Vendor column)'],
+  ['Bill cost category', '', 'Exact text from Lists: Cost Categories'],
+  ['Default due in (days)', '0', 'Due date = bill date + this many days when Due Date is blank'],
   ['## Without the PC bridge (Data source email or api)', '', ''],
   ['AppFolio address', 'yourcompany', 'The part before .appfolio.com (API mode)'],
   ['Tenants report search', 'from:appfolio subject:"Tenant Directory" has:attachment newer_than:3d', 'Gmail search for the scheduled Tenant Directory CSV'],
   ['Vacancy report search', 'from:appfolio subject:"Unit Vacancy" has:attachment newer_than:3d', 'Optional'],
   ['Applications report search', 'from:appfolio subject:"Rental Applications" has:attachment newer_than:3d', 'Optional'],
+  ['Delinquency report search', 'from:appfolio subject:"Delinquency" has:attachment newer_than:3d', 'Optional'],
   ['Tenants API report', 'tenant_directory', 'API mode'],
   ['Vacancy API report', 'unit_vacancy', 'API mode'],
   ['Applications API report', 'rental_applications', 'API mode'],
+  ['Delinquency API report', 'delinquency', 'API mode']
 ];
 
 function settings_() {
@@ -118,15 +153,26 @@ function settings_() {
     escalate: num('Escalate after (days)', 14),
     stale: num('Stale after (days)', 60),
     expiringDays: num('Leases ending within (days)', 90),
+    increaseMonths: num('Rent increase every (months)', 12),
+    increaseAhead: num('Increase heads-up (days)', 30),
     reminderSubject: s['Reminder subject'] || 'Reminder: your lease for {unit} is waiting for your signature',
     reminderSubjectEs: s['Reminder subject (Spanish)'] || 'Recordatorio: su contrato de arrendamiento de {unit} está esperando su firma',
+    delinquencyTo: splitEmails_(s['Delinquency emails']),
+    delinquencyMin: num('Delinquency threshold ($)', 500),
+    moveoutTo: splitEmails_(s['Move-out alert emails']),
+    ledgerTo: splitEmails_(s['Ledger review to']),
+    ledgerCc: splitEmails_(s['Ledger review CC']),
+    approvers: splitEmails_(s['Bill approvers']).map(function (e) { return e.toLowerCase(); }),
+    billNotify: splitEmails_(s['Bill notification emails']),
+    billSearch: s['Bill email search'] || '',
+    reimbursementPayee: s['Reimbursement payee'] || '',
+    costCategory: s['Bill cost category'] || '',
+    dueDays: num('Default due in (days)', 0),
     subdomain: s['AppFolio address'],
     searches: { tenants: s['Tenants report search'], vacancies: s['Vacancy report search'],
-                applications: s['Applications report search'],
-              },
+                applications: s['Applications report search'], delinquency: s['Delinquency report search'] },
     apiReports: { tenants: s['Tenants API report'], vacancies: s['Vacancy API report'],
-                  applications: s['Applications API report'],
-                },
+                  applications: s['Applications API report'], delinquency: s['Delinquency API report'] },
     forceTest: false
   };
 }
@@ -144,14 +190,30 @@ function alertTo_(cfg) {
 var TRACKER_HEADERS = ['Status', 'Unit / Property', 'Tenant names', 'Tenant emails', 'Lease sent on',
   'New lease starts', 'Old lease ends', 'Reminders sent', 'Last reminder', 'Signed on', 'Notes',
   'AppFolio resent on', 'AppFolio lease ID', 'Signature status', 'Reminders go to', 'Text to send', 'Reminder facts',
-  'Language'];
+  'Language', 'Owner', 'Last rent increase', 'Increase due',
+  'Renewal decision', 'Renewal monthly rent', 'Renewal response on', 'Renewal review ID'];
 var C = { status: 0, unit: 1, names: 2, emails: 3, sent: 4, newStart: 5, oldEnd: 6, count: 7, last: 8,
-          signed: 9, notes: 10, resent: 11, docId: 12, signers: 13, remind: 14, text: 15, facts: 16, lang: 17 };
+          signed: 9, notes: 10, resent: 11, docId: 12, signers: 13, remind: 14, text: 15, facts: 16, lang: 17,
+          owner: 18, lastIncrease: 19, increaseDue: 20 };
 var LANGUAGES = ['English', 'Spanish'];
-var TRACKER_STATUSES = ['Out for signing', 'Ready to countersign', 'Renewal due', 'Signed', 'Paused', 'Cancelled'];
+var TRACKER_STATUSES = ['Out for signing', 'Ready to countersign', 'Renewal due', 'Month-to-month', 'Signed', 'Paused', 'Cancelled'];
 
+var BILL_HEADERS = ['Request ID', 'Status', 'Received', 'From', 'Email subject', 'Reimbursable',
+  'Expense Vendor', 'Payee', 'Property', 'GL Account', 'Amount', 'Bill Date', 'Due Date',
+  'Description of Work', 'Receipt Link', 'Notes / Error', 'Approved By', 'Approved At',
+  'AppFolio Bill ID', 'AppFolio Bill Link', 'Payment Status', 'Last Updated',
+  'Payee ID', 'Property ID', 'GL Account ID', 'Reference', 'Payload Hash', 'Event ID', 'Approval Snapshot'];
+var BILL_STATUSES = ['NEEDS REVIEW', 'APPROVED', 'POSTED', 'PAID', 'NEEDS CORRECTION', 'REJECTED'];
+
+var LIST_HEADERS = {
+  vendors: ['Vendor', 'Vendor ID', 'Name', 'Default GL Account', 'Payment Type', 'Payee Choice'],
+  properties: ['Property', 'Property ID', 'Name'],
+  gl: ['GL Account', 'GL Account ID'],
+  categories: ['Cost Category', 'Cost Category ID']
+};
 
 function setup() {
+  renewalRequireBound_();
   var ss = SpreadsheetApp.getActive();
   var s = ss.getSheetByName(TAB.settings) || ss.insertSheet(TAB.settings, 0);
   if (s.getLastRow() < 1) {
@@ -179,7 +241,16 @@ function setup() {
   tracker.getRange(2, C.lang + 1, 999, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(LANGUAGES, true).setAllowInvalid(false).build());
   ensureTab_(TAB.log, ['When', 'Unit', 'To', 'Reminder #', 'Result', 'Detail']);
+  ensureTab_(TAB.bills, BILL_HEADERS);
+  var bills = ss.getSheetByName(TAB.bills);
+  bills.getRange(2, col_(BILL_HEADERS, 'Status'), 999, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(BILL_STATUSES, true).build());
+  bills.getRange(2, col_(BILL_HEADERS, 'Reimbursable'), 999, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireCheckbox().build());
+  ensureTab_(TAB.moveouts, ['When', 'Type', 'Property', 'Unit', 'Tenant', 'Move-out date', 'Sent to', 'Delivery ID']);
   ensureTab_(TAB.bridgeLog, ['When', 'Action', 'Delivery ID', 'Result', 'Detail']);
+  Object.keys(LIST_HEADERS).forEach(function (k) { ensureTab_(TAB[k], LIST_HEADERS[k]); });
+  applyBillDropdowns_();
   SpreadsheetApp.getUi().alert('Ready.\n\n1. Fill in the Settings tab (emails are pre-filled with your address).\n' +
     '2. Deploy the web app (README step A4), then AppFolio Tools > 2. Connect the PC bridge.');
 }
@@ -211,6 +282,7 @@ function col_(headers, name) { return headers.indexOf(name) + 1; }
 // ================================================================ PC bridge connection
 
 function connectBridge() {
+  renewalRequireBound_();
   var ui = SpreadsheetApp.getUi();
   var props = PropertiesService.getScriptProperties();
   var token = props.getProperty('BRIDGE_TOKEN');
@@ -258,6 +330,7 @@ var WEB_APP_URL_RE = /^https:\/\/script\.google\.com\/(?:a\/macros\/[A-Za-z0-9.-
 function randomKey_() { return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''); }
 
 function showStatus() {
+  renewalRequireBound_();
   var props = PropertiesService.getScriptProperties();
   var last = props.getProperty('LAST_BRIDGE_CONTACT');
   var lines = [
@@ -272,13 +345,15 @@ function showStatus() {
 }
 
 /** A browser visit shows this; the bridge always uses POST. */
-function doGet() {
+function doGet(e) {
+  if (e && e.parameter && e.parameter.page === 'renewals') return renewalReviewPage_(e.parameter.token);
   return json_({ ok: true, app: 'AppFolio Assistant', version: VERSION, note: 'This address is used by the PC bridge.' });
 }
 
 var NO_DEDUPE = { 'ping': true, 'bills.queue': true, 'bills.result': true, 'bills.payment': true };
 
 function doPost(e) {
+  if (e && e.parameter && e.parameter.action === 'renewal-submit') return submitRenewalReview_(e.parameter);
   var request;
   try { request = JSON.parse(e && e.postData ? e.postData.contents : ''); }
   catch (err) { return json_({ ok: false, error: 'Request body is not JSON' }); }
@@ -318,7 +393,15 @@ function doPost(e) {
 var HANDLERS = {
   'ping': handlePing_,
   'leasing.sync': handleLeasingSync_,
+  'leases.detail': handleLeaseDetail_,
+  'delinquency.report': handleDelinquency_,
+  'moveout.reminder': handleMoveout_,
+  'moveout.ledger_review': handleLedgerReview_,
   'alert': handleAlert_,
+  'lists.update': handleLists_,
+  'bills.queue': handleBillsQueue_,
+  'bills.result': handleBillsResult_,
+  'bills.payment': handleBillsPayment_
 };
 
 function json_(obj) {
@@ -368,6 +451,7 @@ function handlePing_(p) {
 // ================================================================ watchdog and automation
 
 function installTriggers() {
+  renewalRequireBound_();
   removeTriggers();
   var cfg = settings_();
   var made = [];
@@ -378,16 +462,27 @@ function installTriggers() {
     ScriptApp.newTrigger('dailyRun').timeBased().everyDays(1).atHour(8).create();
     made.push('daily run at 8-9 AM (data from AppFolio ' + cfg.source + ')');
   }
+  if (cfg.billSearch) {
+    ScriptApp.newTrigger('checkBillEmails').timeBased().everyMinutes(15).create();
+    made.push('bill emails every 15 minutes');
+  }
+  if (PropertiesService.getScriptProperties().getProperty('RENEWALS_ENABLED') === 'YES') {
+    enableLeaseRenewals();
+    made.push('monthly renewal emails (10 days before month-end)');
+    if (renewalOwnerReady_() && renewalEffectiveEmail_() === RENEWAL_OWNER_EMAIL) ensureRenewalOwnerWorker_();
+  }
   SpreadsheetApp.getUi().alert('Automation is on:\n- ' + made.join('\n- ') +
     (cfg.source === 'bridge' ? '\n\nThe PC bridge decides when emails go out (its scheduled tasks).' : ''));
 }
 
 function removeTriggers() {
+  renewalRequireBound_();
   ScriptApp.getProjectTriggers().forEach(function (tr) { ScriptApp.deleteTrigger(tr); });
 }
 
 /** Emails the alert list if the PC bridge has gone quiet (PC off, asleep, sign-in expired). */
 function watchdog() {
+  renewalRequireBound_();
   var props = PropertiesService.getScriptProperties();
   var last = props.getProperty('LAST_BRIDGE_CONTACT');
   var hours = last ? (Date.now() - new Date(last).getTime()) / 3600000 : 999;
@@ -412,6 +507,8 @@ function handleLeasingSync_(p) {
   var today = p.today ? asDate_(p.today) : todayDate_();
   var changes = syncTrackerFromBridge_(p.leases || [], today);
   updateTracker_(today);
+  try { changes = changes.concat(applyLeaseDetail_(today)); }
+  catch (err) { changes.push('Month-to-month / owner update skipped: ' + (err && err.message || err)); }
   var run = p.run || {};
   var lines = changes.slice();
   var cfg = settings_();
@@ -439,7 +536,8 @@ function syncTrackerFromBridge_(leases, today) {
     if (i === undefined) {
       // A row staff typed by hand for the same unit becomes this lease's row.
       for (var k = 0; k < rows.length; k++) {
-        if (!rows[k][C.docId] && (rows[k][C.status] === 'Out for signing' || rows[k][C.status] === 'Renewal due') &&
+        if (!rows[k][C.docId] && (rows[k][C.status] === 'Out for signing' || rows[k][C.status] === 'Renewal due' ||
+            rows[k][C.status] === 'Month-to-month') &&
             normalize_(rows[k][C.unit]) === normalize_(l.unit)) { i = k; break; }
       }
     }
@@ -493,9 +591,130 @@ function writeTrackerRows_(sheet, rows) {
   if (rows.length) sheet.getRange(2, 1, rows.length, TRACKER_HEADERS.length).setValues(rows);
 }
 
+// ================================================================ month-to-month, owner and rent increases
+
+/** The PC bridge sends AppFolio's Lease Expiration Detail (month-to-month included) once a day. */
+function handleLeaseDetail_(p) {
+  var table = p.leases || [];
+  if (table.length < 21) throw new Error('Lease detail has only ' + Math.max(table.length - 1, 0) + ' rows - not saved');
+  writeTable_(TAB.leases, table);
+  var today = p.today ? asDate_(p.today) : todayDate_();
+  var lines = applyLeaseDetail_(today);
+  return { result: (table.length - 1) + ' leases; ' + lines.length + ' tracker changes', lines: lines };
+}
+
+function addMonths_(d, n) {
+  var r = new Date(d.getFullYear(), d.getMonth() + n, d.getDate());
+  if (r.getDate() !== d.getDate()) r.setDate(0); // Jan 31 + 1 month = Feb 28/29
+  return r;
+}
+
+/**
+ * Fills Owner and Last rent increase on every tracker row, adds a Month-to-month row for each
+ * month-to-month tenant, keeps its Increase due date, and closes the row once AppFolio shows a new
+ * lease or the tenant is gone. Month-to-month rows never get tenant reminder emails.
+ */
+function applyLeaseDetail_(today) {
+  var detail = table_(TAB.leases);
+  if (!detail.length) return [];
+  var cfg = settings_();
+  today = today || todayDate_();
+  var sheet = ensureTab_(TAB.tracker, TRACKER_HEADERS, 1);
+  var rows = trackerRows_(sheet);
+  var lines = [];
+
+  var byUnit = {};
+  detail.forEach(function (d) {
+    var u = normalize_(pick_(d, ['Unit']));
+    if (u) (byUnit[u] = byUnit[u] || []).push(d);
+  });
+  var emailsByUnit = {};
+  table_(TAB.tenants).forEach(function (t) {
+    var u = normalize_(pick_(t, ['Unit', 'Property', 'Property Name', 'Address']));
+    var e = String(pick_(t, ['Emails', 'Email', 'Email Address']) || '');
+    if (u && e) emailsByUnit[u] = emailsByUnit[u] ? emailsByUnit[u] + ', ' + e : e;
+  });
+  var isMtm = function (d) { return /^y/i.test(String(pick_(d, ['Month-to-month']))); };
+  var mtmOf = function (u) { return (byUnit[u] || []).filter(isMtm)[0] || null; };
+
+  // 1. Owner and Last rent increase on every row; close Month-to-month rows that no longer are.
+  rows.forEach(function (r) {
+    var u = normalize_(r[C.unit]);
+    var matches = byUnit[u] || [];
+    var d = mtmOf(u) || matches[0];
+    if (d) {
+      var owner = pick_(d, ['Owner']);
+      if (owner) r[C.owner] = owner;
+      var inc = latest_([asDate_(r[C.lastIncrease]), asDate_(pick_(d, ['Last Rent Increase']))]);
+      if (inc) r[C.lastIncrease] = inc;
+    }
+    if (r[C.status] !== 'Month-to-month') return;
+    if (!matches.length) {
+      r[C.status] = 'Signed'; r[C.signed] = today; r[C.increaseDue] = '';
+      r[C.notes] = appendNote_(r[C.notes], 'Month-to-month ended: no longer in AppFolio\'s lease list (moved out?)');
+      lines.push(r[C.unit] + ': month-to-month closed (not in AppFolio)');
+    } else if (!mtmOf(u)) {
+      r[C.status] = 'Signed'; r[C.signed] = today; r[C.increaseDue] = '';
+      r[C.notes] = appendNote_(r[C.notes], 'Month-to-month ended: AppFolio shows a new lease');
+      lines.push(r[C.unit] + ': month-to-month closed (new lease)');
+    }
+  });
+
+  // 2. Add a row for each month-to-month tenant not already on the tracker.
+  var busy = {};
+  rows.forEach(function (r) {
+    var u = normalize_(r[C.unit]);
+    var st = r[C.status];
+    if (st === 'Out for signing' || st === 'Ready to countersign' || st === 'Renewal due' ||
+        st === 'Month-to-month' || st === 'Paused') busy[u] = true;
+    // Staff who cancel a month-to-month row are not asked again for the same tenancy.
+    if (st === 'Cancelled') {
+      var d = mtmOf(u);
+      var end = d && asDate_(pick_(d, ['Lease Expires']));
+      var rowEnd = asDate_(r[C.oldEnd]);
+      if (d && ((!end && !rowEnd) || (end && rowEnd && end.getTime() === rowEnd.getTime()))) busy[u] = true;
+    }
+  });
+  Object.keys(byUnit).forEach(function (u) {
+    var d = mtmOf(u);
+    if (!d || busy[u]) return;
+    busy[u] = true;
+    var r = blankTrackerRow_();
+    r[C.status] = 'Month-to-month';
+    r[C.unit] = pick_(d, ['Unit']);
+    r[C.names] = pick_(d, ['Tenant']);
+    r[C.emails] = emailsByUnit[u] || '';
+    r[C.oldEnd] = asDate_(pick_(d, ['Lease Expires'])) || '';
+    r[C.owner] = pick_(d, ['Owner']);
+    var inc = asDate_(pick_(d, ['Last Rent Increase']));
+    if (inc) {
+      r[C.lastIncrease] = inc;
+      r[C.notes] = 'Added automatically: month-to-month';
+    } else {
+      var est = latest_([asDate_(pick_(d, ['Last Lease Renewal'])), asDate_(pick_(d, ['Move In']))]);
+      if (est) r[C.lastIncrease] = est;
+      r[C.notes] = 'Added automatically: month-to-month. No rent increase in AppFolio; Last rent increase is ' +
+        (est ? 'the last renewal or move-in date' : 'unknown') + ' - type the real date if you know it';
+    }
+    rows.push(r);
+    lines.push(r[C.unit] + ': added (month-to-month)');
+  });
+
+  // 3. Increase due = Last rent increase + 12 months (setting), on month-to-month rows only.
+  rows.forEach(function (r) {
+    if (r[C.status] !== 'Month-to-month') return;
+    var last = asDate_(r[C.lastIncrease]);
+    r[C.increaseDue] = last ? addMonths_(last, cfg.increaseMonths) : '';
+  });
+
+  writeTrackerRows_(sheet, rows);
+  return lines;
+}
+
 // ================================================================ leasing: data without the PC bridge
 
 function dailyRun() {
+  renewalRequireBound_();
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) return;
   try {
@@ -515,14 +734,14 @@ function dailyRun() {
 }
 
 function refreshData() {
+  renewalRequireBound_();
   var cfg = settings_();
   if (cfg.source === 'bridge') {
     try { SpreadsheetApp.getUi().alert('Data source is "bridge": the PC bridge fills these tabs. Nothing to refresh here.'); } catch (e) {}
     return [];
   }
   var loaded = [];
-  var kinds = ['tenants', 'vacancies', 'applications'];
-  kinds.forEach(function (kind) {
+  ['tenants', 'vacancies', 'applications', 'delinquency'].forEach(function (kind) {
     var rows = cfg.source === 'api' ? fetchApi_(cfg, cfg.apiReports[kind]) : fetchEmailCsv_(cfg.searches[kind]);
     if (rows === null) return; // not configured / no email today: keep the last copy
     writeTable_(TAB[kind], rows);
@@ -548,6 +767,7 @@ function fetchEmailCsv_(query) {
 }
 
 function promptApiKeys() {
+  renewalRequireBound_();
   var ui = SpreadsheetApp.getUi();
   var id = ui.prompt('AppFolio Reports API Client ID').getResponseText().trim();
   var secret = ui.prompt('AppFolio Reports API Client Secret').getResponseText().trim();
@@ -664,18 +884,21 @@ function updateTracker_(today) {
 // ================================================================ reminders
 
 function previewReminders() {
+  renewalRequireBound_();
   var lines = runReminders_(false, settings_());
   SpreadsheetApp.getUi().alert(lines.join('\n') || 'Nothing is out for signing.');
   return lines;
 }
 
-function sendDueReminders() { return runReminders_(true, settings_()); }
+function sendDueReminders() {
+  renewalRequireBound_(); return runReminders_(true, settings_()); }
 
 /**
  * Sends YOU the reminder the selected Lease Tracker row would get today, written the same way
  * (Gemini or standard). Nothing goes to the tenant and the reminder count does not change.
  */
 function sampleReminder() {
+  renewalRequireBound_();
   var ui = SpreadsheetApp.getUi();
   var sheet = SpreadsheetApp.getActiveSheet();
   if (sheet.getName() !== TAB.tracker || sheet.getActiveRange().getRow() < 2) {
@@ -957,7 +1180,7 @@ function buildReminder_(cfg, r, d, today) {
   } catch (err) {
     var why = String(err.message || err).split(key).join('...').replace(/key=[^&\s)]+/g, 'key=...');
     // Overloaded, hung, or the key was refused: the next lease would fail the same way, so stop asking this run.
-    if (err.unavailable || /timeout|timed out|HTTP 40[123]\b/i.test(why)) aiDown_ = why.slice(0, 80);
+    if (err.unavailable || /timeout|timed out|HTTP 40[13]\b/i.test(why)) aiDown_ = why.slice(0, 80);
     fallback.by = 'standard (Gemini failed: ' + why.slice(0, 160) + ')';
     return fallback;
   }
@@ -1103,7 +1326,8 @@ function signedDetail_(r, facts, today) {
 
 // ================================================================ leasing summary
 
-function sendSummary() { sendSummary_(settings_()); }
+function sendSummary() {
+  renewalRequireBound_(); sendSummary_(settings_()); }
 
 function sendSummary_(cfg, today) {
   var rows = trackerRows_();
@@ -1112,13 +1336,20 @@ function sendSummary_(cfg, today) {
   var counter = rows.filter(function (r) { return r[C.status] === 'Ready to countersign'; });
   var due = rows.filter(function (r) { return r[C.status] === 'Renewal due'; });
   var signedRecently = rows.filter(function (r) { return r[C.status] === 'Signed' && asDate_(r[C.signed]) && days_(asDate_(r[C.signed]), today) <= 7; });
+  var increaseSoon = new Date(today.getTime() + cfg.increaseAhead * 86400000);
+  var increases = rows.filter(function (r) {
+    var due = asDate_(r[C.increaseDue]);
+    return r[C.status] === 'Month-to-month' && due && due <= increaseSoon;
+  }).sort(function (a, b) { return asDate_(a[C.increaseDue]) - asDate_(b[C.increaseDue]); });
   var vac = table_(TAB.vacancies);
   var apps = table_(TAB.applications);
-  var kpiList = [['Waiting for signature', out.length], ['To countersign', counter.length], ['Renewals to start', due.length],
-                 ['Signed this week', signedRecently.length], ['Vacant units', vac.length]];
-  var extra = '';
+  var delinquent = table_(TAB.delinquency).filter(function (d) {
+    return money_(pick_(d, ['Total Balance', 'Amount Receivable', 'Balance', 'Total', 'Amount Owed', 'Past Due'])) > cfg.delinquencyMin;
+  });
   var html = header_('Leasing summary', cfg, today) +
-    kpis_(kpiList) +
+    kpis_([['Waiting for signature', out.length], ['To countersign', counter.length], ['Renewals to start', due.length],
+           ['Signed this week', signedRecently.length], ['Rent increases due', increases.length],
+           ['Vacant units', vac.length], ['Over $' + cfg.delinquencyMin, delinquent.length]]) +
     section_('Waiting for tenant signature', ['Unit', 'Tenants', 'Sent', 'Days', 'Reminders', 'Next step'], out.map(function (r) {
       var age = r[C.sent] ? days_(asDate_(r[C.sent]), today) : '';
       var d = decideReminder_(r, cfg, today);
@@ -1130,18 +1361,123 @@ function sendSummary_(cfg, today) {
     section_('Waiting for your countersignature', ['Unit', 'Tenants'], counter.map(function (r) { return [r[C.unit], r[C.names]]; })) +
     section_('Renewals to start (lease ending within ' + cfg.expiringDays + ' days)', ['Unit', 'Tenants', 'Lease ends'],
       due.map(function (r) { return [r[C.unit], r[C.names], fmt_(r[C.oldEnd])]; })) +
+    section_('Month-to-month: rent increase due within ' + cfg.increaseAhead + ' days', ['Unit', 'Tenants', 'Owner', 'Last increase', 'Increase due'],
+      increases.map(function (r) {
+        var due = asDate_(r[C.increaseDue]);
+        return [esc_(r[C.unit]), esc_(r[C.names]), esc_(r[C.owner]), esc_(fmt_(r[C.lastIncrease])),
+                esc_(fmt_(due)) + (due <= today ? ' <b style="color:#b42318">INCREASE DUE</b>' : '')];
+      }), true) +
     section_('Signed in the last 7 days', ['Unit', 'Tenants', 'Signed'], signedRecently.map(function (r) { return [r[C.unit], r[C.names], fmt_(r[C.signed])]; })) +
     section_('Vacant units', ['Unit', 'Days vacant', 'Rent ready', 'Advertised rent'], vac.slice(0, 40).map(function (v) {
       return [pick_(v, ['Unit', 'Address', 'Property']), pick_(v, ['Days Vacant']), pick_(v, ['Rent Ready']), pick_(v, ['Advertised Rent', 'Rent'])];
     })) +
     section_('Open rental applications', ['Applicant', 'Unit', 'Received', 'Status'], apps.slice(0, 25).map(function (a) {
       return [pick_(a, ['Applicant', 'Applicants', 'Name']), pick_(a, ['Unit', 'Unit Name', 'Property']), fmt_(pick_(a, ['Received', 'Received On'])), pick_(a, ['Status'])];
-    })) + extra + footer_('Leasing summary') + '</div></div>';
+    })) +
+    section_('Balances over $' + cfg.delinquencyMin, ['Tenant', 'Unit', 'Balance'], delinquent.slice(0, 60).map(function (d) {
+      return [pick_(d, ['Tenant', 'Name']), pick_(d, ['Unit', 'Property']), usd_(money_(pick_(d, ['Total Balance', 'Amount Receivable', 'Balance', 'Total', 'Amount Owed', 'Past Due'])))];
+    })) + footer_('Leasing summary') + '</div></div>';
   var to = cfg.staff.length ? cfg.staff : alertTo_(cfg);
   deliver_(cfg, to, 'Leasing summary - ' + out.length + ' unsigned, ' + due.length + ' renewals to start (' +
     Utilities.formatDate(today, Session.getScriptTimeZone(), 'MMM d') + ')', html);
 }
 
+// ================================================================ delinquency
+
+function handleDelinquency_(p) {
+  var meta = p.meta || {}, data = p.data || [];
+  var cfg = settings_();
+  writeTable_(TAB.delinquency, [['Tenant', 'Property', 'Unit', 'Status', 'Move-in', 'Base Rent', 'Rent', 'Other', 'Late Fees', 'Total Balance', 'Unpaid charges']]
+    .concat(data.map(function (r) {
+      return [r.Tenant, r.PropertyName || r.PropertyAddress, r.Unit, r.Status, r.MoveIn, r.BaseRent_raw, r.RentDue_raw,
+              r.OtherCharges_raw, r.LateFees_raw, r.PastDue_raw, r.UnpaidChargesUrl];
+    })));
+  var total = data.reduce(function (s, r) { return s + Number(r.PastDue_raw || 0); }, 0);
+  var threshold = Number(meta.threshold || 500);
+  var reportDay = meta.reportDateLocal ? asDate_(meta.reportDateLocal) : todayDate_();
+  var note = meta.balanceMode === 'prior_month_only'
+    ? 'Days 1-' + (meta.currentMonthRentExclusionThroughDay || 5) + ' of the month: this month\'s rent is not counted yet.'
+    : 'Full past-due balance.';
+  var html = header_('Delinquency over ' + usd_(threshold), cfg, reportDay) +
+    kpis_([['Tenants', data.length], ['Total owed', usd_(total)], ['Late fees in total', usd_(meta.lateFeeAmount || 0)]]) +
+    '<p style="color:#61707d;font-size:12px;margin:0 0 6px">' + esc_(note) + ' Balances come from AppFolio\'s itemized Tenant Unpaid Charges.</p>' +
+    section_('Balances over ' + usd_(threshold), ['Tenant', 'Property / unit', 'Move-in', 'Base rent', 'Rent', 'Other', 'Late fees', 'Total'],
+      data.map(function (r) {
+        var name = r.UnpaidChargesUrl && /^https:\/\//.test(r.UnpaidChargesUrl)
+          ? '<a href="' + esc_(r.UnpaidChargesUrl) + '" style="color:#155eef;text-decoration:none">' + esc_(r.Tenant) + '</a>' : esc_(r.Tenant);
+        return [name, esc_([r.PropertyName || r.PropertyAddress, r.Unit].filter(String).join(' - ')), esc_(r.MoveIn),
+                esc_(r.BaseRent), esc_(r.RentDue), esc_(r.OtherCharges), esc_(r.LateFees), '<b>' + esc_(r.PastDue) + '</b>'];
+      }), true) + footer_('Delinquency report') + '</div></div>';
+  var to = cfg.delinquencyTo.length ? cfg.delinquencyTo : alertTo_(cfg);
+  deliver_(cfg, to, 'Delinquency over ' + usd_(threshold) + ' - ' + data.length + ' tenants, ' + usd_(total) + ' (' +
+    Utilities.formatDate(reportDay, Session.getScriptTimeZone(), 'MMM d') + ')', html);
+  return { result: data.length + ' balances emailed to ' + (cfg.testEmail || to.join(', ')) };
+}
+
+// ================================================================ move-outs
+
+function handleMoveout_(p) {
+  var cfg = settings_();
+  var t = p.tenant || {}, prop = p.property || {}, w = p.waterSewer || {};
+  var title = prop.name || prop.address || 'Property';
+  var link = /^https:\/\//.test(t.directoryUrl || '') ? '<a href="' + esc_(t.directoryUrl) + '" style="color:#155eef">' + esc_(title) + '</a>' : '<b>' + esc_(title) + '</b>';
+  var utility;
+  if (prop.municipalityKey && prop.municipalityKey !== 'unmapped' && (w.department || w.paymentPortalUrl || w.phone)) {
+    utility = '<table role="presentation" style="border-collapse:collapse;width:100%">' +
+      row_('Town', prop.municipality) + row_('Department', w.department) +
+      row_('Pay online', linkOrText_(w.paymentPortalUrl), true) + row_('Also', linkOrText_(w.secondaryPaymentPortalUrl), true) +
+      row_('Phone', w.phone) + row_('Office', w.officeAddress) +
+      row_('Notes', (w.requiresMultipleAccounts ? 'This town may bill water and sewer on separate accounts. ' : '') + (w.notes || '')) +
+      row_('Verified', w.verifiedOn) + '</table>';
+  } else {
+    utility = '<p style="background:#faeeda;padding:10px;border-radius:6px">No verified water/sewer details for this town yet. ' +
+      'Check who bills water and sewer for this address and confirm the final reading is paid.</p>';
+  }
+  var html = '<div style="font-family:Arial,sans-serif;color:#101828;line-height:1.5;max-width:680px">' +
+    '<h2 style="margin:0 0 8px">Move-out started</h2>' +
+    '<p style="margin:0 0 14px">A move-out was started in AppFolio. Please confirm the final water and sewer are paid.</p>' +
+    '<table role="presentation" style="border-collapse:collapse;width:100%;margin-bottom:16px">' +
+    row_('Property', link, true) + row_('Address', prop.address) + row_('Unit', t.unit || 'N/A') +
+    row_('Tenant', t.name) + row_('Move-out date', fmt_(t.moveOutOn) || t.moveOutOn) + '</table>' +
+    '<h3 style="margin:0 0 6px">Water and sewer</h3>' + utility + footer_('Move-out alert · ' + (p.deliveryId || '')) + '</div>';
+  var to = cfg.moveoutTo.length ? cfg.moveoutTo : alertTo_(cfg);
+  deliver_(cfg, to, 'Move-out started: ' + title + ' - confirm final water & sewer', html);
+  moveoutLog_('Move-out alert', prop, t, to, p.deliveryId);
+  return { result: 'move-out alert sent for ' + title };
+}
+
+function handleLedgerReview_(p) {
+  var cfg = settings_();
+  var t = p.tenant || {}, prop = p.property || {}, ledger = p.ledger || {};
+  var pdf = String(ledger.pdfBase64 || '');
+  if (!pdf || !/^[A-Za-z0-9+/]+={0,2}$/.test(pdf)) throw new Error('Ledger PDF is missing or invalid');
+  if (!/\.pdf$/i.test(ledger.filename || '')) throw new Error('Ledger PDF filename is invalid');
+  var balance = Number(ledger.currentOpenBalance);
+  if (!isFinite(balance)) throw new Error('Current open balance is invalid');
+  var label = prop.name || prop.address || 'Property';
+  var propHtml = /^https:\/\//.test(t.directoryUrl || '') ? '<a href="' + esc_(t.directoryUrl) + '" style="color:#155eef;text-decoration:none;font-weight:700">' + esc_(label) + '</a>' : '<strong>' + esc_(label) + '</strong>';
+  var html = '<div style="font-family:Arial,sans-serif;color:#101828;line-height:1.5;max-width:680px">' +
+    '<h2 style="margin:0 0 8px">Move-out ledger review</h2>' +
+    '<p style="margin:0 0 18px">Please review the attached tenant ledger and make sure any and all charges have been added.</p>' +
+    '<table role="presentation" style="border-collapse:collapse;width:100%;margin-bottom:18px">' +
+    row_('Property', propHtml, true) + row_('Address', prop.address) + row_('Unit', t.unit || 'N/A') + row_('Tenant', t.name) +
+    row_('Move-out date', fmt_(t.moveOutOn) || t.moveOutOn) +
+    row_(balance < 0 ? 'Current credit balance' : 'Current open balance', '<b>' + (balance < 0 ? usd_(Math.abs(balance)) + ' credit' : usd_(balance)) + '</b>', true) +
+    '</table><div style="background:#f2f4f7;border-radius:8px;padding:14px 16px;margin-bottom:18px"><strong>Checklist</strong>' +
+    '<ul style="margin:8px 0 0;padding-left:20px"><li>Review the attached current tenant ledger.</li><li>Confirm all move-out-related charges have been added.</li>' +
+    '<li>Confirm the current balance is correct.</li><li>Complete any needed updates in AppFolio.</li></ul></div>' +
+    footer_('45-day move-out follow-up · ' + (p.deliveryId || '')) + '</div>';
+  var blob = Utilities.newBlob(Utilities.base64Decode(pdf), 'application/pdf', ledger.filename);
+  var to = cfg.ledgerTo.length ? cfg.ledgerTo : alertTo_(cfg);
+  deliver_(cfg, to, 'Move-out ledger review: ' + label + ' - 45-day follow-up', html, cfg.ledgerCc, [blob]);
+  moveoutLog_('45-day ledger review', prop, t, to.concat(cfg.ledgerCc), p.deliveryId);
+  return { result: 'ledger review sent for ' + label };
+}
+
+function moveoutLog_(type, prop, t, to, id) {
+  var sheet = ensureTab_(TAB.moveouts, ['When', 'Type', 'Property', 'Unit', 'Tenant', 'Move-out date', 'Sent to', 'Delivery ID']);
+  sheet.appendRow([new Date(), type, prop.name || prop.address || '', t.unit || '', t.name || '', t.moveOutOn || '', to.join(', '), id || '']);
+}
 
 // ================================================================ alerts from the PC
 
@@ -1158,8 +1494,306 @@ function handleAlert_(p) {
   return { result: 'alert emailed' };
 }
 
+// ================================================================ bills: lists from AppFolio
+
+function handleLists_(p) {
+  var map = { vendors: 'vendors', properties: 'properties', glAccounts: 'gl', costCategories: 'categories' };
+  var counts = [];
+  Object.keys(map).forEach(function (key) {
+    var list = p[key];
+    if (!list || !list.length) return;
+    var headers = LIST_HEADERS[map[key]];
+    writeTable_(TAB[map[key]], [headers].concat(list.map(function (o) { return headers.map(function (h) { return o[h] == null ? '' : o[h]; }); })));
+    counts.push(key + ' ' + list.length);
+  });
+  applyBillDropdowns_();
+  return { result: 'lists updated: ' + counts.join(', ') };
+}
+
+function applyBillDropdowns_() {
+  var ss = SpreadsheetApp.getActive();
+  var bills = ss.getSheetByName(TAB.bills);
+  if (!bills) return;
+  [['Payee', TAB.vendors], ['Property', TAB.properties], ['GL Account', TAB.gl]].forEach(function (pair) {
+    var list = ss.getSheetByName(pair[1]);
+    if (!list || list.getLastRow() < 2) return;
+    var rule = SpreadsheetApp.newDataValidation().requireValueInRange(list.getRange(2, 1, list.getLastRow() - 1, 1), true)
+      .setAllowInvalid(false).build();
+    bills.getRange(2, col_(BILL_HEADERS, pair[0]), 999, 1).setDataValidation(rule);
+  });
+}
+
+function listLookup_(tab, labelHeader, idHeader, label) {
+  var want = collapse_(label);
+  if (!want) return null;
+  var matches = table_(tab).filter(function (r) { return collapse_(r[key_(labelHeader)]) === want; });
+  if (matches.length !== 1) return { error: matches.length ? 'matches ' + matches.length + ' rows' : 'is not in ' + tab };
+  return { label: collapse_(matches[0][key_(labelHeader)]), id: collapse_(matches[0][key_(idHeader)]) };
+}
+
+// ================================================================ bills: requests and approval
+
+function billSheet_() { return ensureTab_(TAB.bills, BILL_HEADERS); }
+
+function billRows_() {
+  var sheet = billSheet_();
+  if (sheet.getLastRow() < 2) return [];
+  return sheet.getRange(2, 1, sheet.getLastRow() - 1, BILL_HEADERS.length).getValues();
+}
+
+function billValue_(row, name) { return row[BILL_HEADERS.indexOf(name)]; }
+function setBill_(row, name, value) { row[BILL_HEADERS.indexOf(name)] = value; }
+function writeBillRow_(index, row) {
+  setBill_(row, 'Last Updated', new Date());
+  billSheet_().getRange(index + 2, 1, 1, BILL_HEADERS.length).setValues([row]);
+}
+
+function selectedBill_() {
+  var sheet = SpreadsheetApp.getActiveSheet();
+  if (sheet.getName() !== TAB.bills) throw new Error('Click a row in the "' + TAB.bills + '" tab first.');
+  var index = sheet.getActiveRange().getRow() - 2;
+  var rows = billRows_();
+  if (index < 0 || index >= rows.length) throw new Error('Click a request row (not the header) first.');
+  return { index: index, row: rows[index] };
+}
+
+function newRequestId_() {
+  var props = PropertiesService.getScriptProperties();
+  var n = Number(props.getProperty('BILL_SEQ') || 0) + 1;
+  props.setProperty('BILL_SEQ', String(n));
+  return 'BR-' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy') + '-' + ('00000' + n).slice(-6);
+}
+
+/** Build the canonical approval payload. Matches app/reimbursement_bills.py normalize_sheet_request exactly. */
+function buildBillPayload_(row, cfg) {
+  var errors = [];
+  var text = function (name, max) {
+    var v = collapse_(billValue_(row, name));
+    if (!v) errors.push(name + ' is required'); else if (v.length > max) errors.push(name + ' is longer than ' + max + ' characters');
+    return v;
+  };
+  var requestId = text('Request ID', 120);
+  var reimbursable = billValue_(row, 'Reimbursable') === true || /^(true|yes|1)$/i.test(String(billValue_(row, 'Reimbursable')));
+  var expenseVendor = text('Expense Vendor', 90);
+  var description = text('Description of Work', 1000);
+  var receipt = text('Receipt Link', 2048);
+  if (receipt && !/^https:\/\//i.test(receipt)) errors.push('Receipt Link must start with https://');
+  var cents = amountCents_(billValue_(row, 'Amount'));
+  if (cents === null) errors.push('Amount must be a dollar amount above 0 with at most 2 decimals');
+  var billDate = isoDate_(billValue_(row, 'Bill Date'));
+  if (!billDate) errors.push('Bill Date must be a date');
+  var dueRaw = billValue_(row, 'Due Date');
+  var dueDate = dueRaw ? isoDate_(dueRaw) : (billDate ? addDaysIso_(billDate, cfg.dueDays) : '');
+  if (!dueDate) errors.push('Due Date must be a date');
+  if (billDate && dueDate && dueDate < billDate) errors.push('Due Date cannot be before Bill Date');
+
+  var payeeLabel = reimbursable ? cfg.reimbursementPayee : billValue_(row, 'Payee');
+  if (reimbursable && !cfg.reimbursementPayee) errors.push('Settings: "Reimbursement payee" is blank');
+  var payee = listLookup_(TAB.vendors, 'Vendor', 'Vendor ID', payeeLabel);
+  if (!payee) errors.push('Payee is required'); else if (payee.error) errors.push('Payee "' + payeeLabel + '" ' + payee.error);
+  if (!reimbursable && payee && !payee.error && collapse_(cfg.reimbursementPayee) === payee.label) {
+    errors.push('Tick Reimbursable when paying back the reimbursement payee');
+  }
+  var property = listLookup_(TAB.properties, 'Property', 'Property ID', billValue_(row, 'Property'));
+  if (!property) errors.push('Property is required'); else if (property.error) errors.push('Property ' + property.error);
+  var gl = listLookup_(TAB.gl, 'GL Account', 'GL Account ID', billValue_(row, 'GL Account'));
+  if (!gl) errors.push('GL Account is required'); else if (gl.error) errors.push('GL Account ' + gl.error);
+  var category = listLookup_(TAB.categories, 'Cost Category', 'Cost Category ID', cfg.costCategory);
+  if (!category) errors.push('Settings: "Bill cost category" is blank'); else if (category.error) errors.push('Bill cost category ' + category.error);
+  var safeId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
+  [['Request ID', requestId], ['Payee ID', payee && payee.id], ['Property ID', property && property.id],
+   ['GL Account ID', gl && gl.id], ['Cost category ID', category && category.id]].forEach(function (pair) {
+    if (pair[1] && !safeId.test(pair[1])) errors.push(pair[0] + ' has unsupported characters');
+  });
+  var reference = '';
+  if (expenseVendor && billDate) {
+    reference = (reimbursable ? 'RB' : 'VP') + ' - ' + expenseVendor + ' ' + billDate.slice(5, 7) + '/' + billDate.slice(8, 10) + '/' + billDate.slice(2, 4);
+    if (reference.length > 100) errors.push('Expense Vendor is too long for the AppFolio reference');
+  }
+  if (errors.length) throw new Error(errors.join('; '));
+  var payload = {
+    schemaVersion: 1, requestId: requestId, expenseVendor: expenseVendor, propertyName: property.label,
+    amountCents: cents, glAccountName: gl.label, billDate: billDate, dueDate: dueDate, reference: reference,
+    description: description, receiptLink: receipt, payeeName: payee.label, payeeId: payee.id,
+    propertyId: property.id, glAccountId: gl.id, costCategoryName: category.label, costCategoryId: category.id
+  };
+  payload.payloadHash = sha256Hex_(canonicalJson_(payload));
+  return payload;
+}
+
+function approveSelectedBill() {
+  renewalRequireBound_();
+  var ui = SpreadsheetApp.getUi();
+  var cfg = settings_();
+  var sel = selectedBill_(), row = sel.row;
+  var status = billValue_(row, 'Status');
+  if (status !== 'NEEDS REVIEW') {
+    ui.alert('Only NEEDS REVIEW requests can be approved (this one is ' + (status || 'blank') + ').' +
+      (status === 'NEEDS CORRECTION' ? '\n\nUse Bills > Copy selected request to a new row, fix it, and approve the copy.' : ''));
+    return;
+  }
+  var user = currentUser_();
+  if (!user || cfg.approvers.indexOf(user) < 0) {
+    ui.alert('You (' + (user || 'unknown account') + ') are not in Settings > Bill approvers.');
+    return;
+  }
+  var props = PropertiesService.getScriptProperties();
+  var projectId = props.getProperty('BRIDGE_PROJECT_ID'), key = props.getProperty('BILL_HMAC_KEY');
+  if (!projectId || !key) { ui.alert('Connect the PC bridge first (AppFolio Tools > 2), then run setup on the PC.'); return; }
+  var payload;
+  try { payload = buildBillPayload_(row, cfg); }
+  catch (err) {
+    setBill_(row, 'Notes / Error', 'Fix before approving: ' + err.message);
+    writeBillRow_(sel.index, row);
+    ui.alert('Not approved - fix these first:\n\n' + err.message.split('; ').join('\n'));
+    return;
+  }
+  var confirm = ui.alert('Approve this bill?', usd_(payload.amountCents / 100) + ' to ' + payload.payeeName + '\n' +
+    payload.propertyName + '\n' + payload.glAccountName + '\nReference: ' + payload.reference +
+    '\n\nThe PC bridge will enter it in AppFolio within a few minutes.', ui.ButtonSet.YES_NO);
+  if (confirm !== ui.Button.YES) return;
+  var snapshot = signApproval_(payload, { projectId: projectId, approvedBy: user, key: key });
+  setBill_(row, 'Status', 'APPROVED');
+  setBill_(row, 'Approved By', user);
+  setBill_(row, 'Approved At', snapshot.approvedAt);
+  setBill_(row, 'Payee ID', payload.payeeId);
+  setBill_(row, 'Property ID', payload.propertyId);
+  setBill_(row, 'GL Account ID', payload.glAccountId);
+  setBill_(row, 'Reference', payload.reference);
+  setBill_(row, 'Due Date', payload.dueDate);
+  setBill_(row, 'Payload Hash', payload.payloadHash);
+  setBill_(row, 'Event ID', snapshot.eventId);
+  setBill_(row, 'Approval Snapshot', JSON.stringify(snapshot));
+  setBill_(row, 'Notes / Error', 'Approved; waiting for the PC bridge');
+  writeBillRow_(sel.index, row);
+}
+
+/** Envelope + HMAC exactly as app/reimbursement_intake.py validate_approved_snapshot expects. */
+function signApproval_(payload, opts) {
+  var envelope = {
+    envelopeVersion: 1,
+    eventId: 'bill-' + payload.requestId + '-' + new Date().getTime(),
+    projectId: opts.projectId,
+    status: 'APPROVED',
+    approvedBy: opts.approvedBy,
+    approvedAt: opts.approvedAt || new Date().toISOString(),
+    payloadHash: payload.payloadHash
+  };
+  var signature = hmacHex_(canonicalJson_(envelope), opts.key);
+  var snapshot = {};
+  Object.keys(payload).forEach(function (k) { snapshot[k] = payload[k]; });
+  Object.keys(envelope).forEach(function (k) { snapshot[k] = envelope[k]; });
+  snapshot.signature = signature;
+  return snapshot;
+}
+
+function rejectSelectedBill() {
+  renewalRequireBound_();
+  var sel = selectedBill_(), row = sel.row;
+  var status = billValue_(row, 'Status');
+  if (status === 'POSTED' || status === 'PAID') { SpreadsheetApp.getUi().alert('This bill is already in AppFolio.'); return; }
+  setBill_(row, 'Status', 'REJECTED');
+  setBill_(row, 'Approval Snapshot', '');
+  setBill_(row, 'Notes / Error', appendNote_(billValue_(row, 'Notes / Error'), 'Rejected by ' + (currentUser_() || 'staff')));
+  writeBillRow_(sel.index, row);
+}
+
+function duplicateSelectedBill() {
+  renewalRequireBound_();
+  var sel = selectedBill_();
+  var copy = sel.row.slice();
+  ['Approved By', 'Approved At', 'AppFolio Bill ID', 'AppFolio Bill Link', 'Payment Status', 'Payee ID', 'Property ID',
+   'GL Account ID', 'Reference', 'Payload Hash', 'Event ID', 'Approval Snapshot'].forEach(function (h) { setBill_(copy, h, ''); });
+  setBill_(copy, 'Request ID', newRequestId_());
+  setBill_(copy, 'Status', 'NEEDS REVIEW');
+  setBill_(copy, 'Notes / Error', 'Copied from ' + billValue_(sel.row, 'Request ID'));
+  setBill_(copy, 'Last Updated', new Date());
+  billSheet_().appendRow(copy);
+}
+
+function currentUser_() {
+  var email = '';
+  try { email = Session.getActiveUser().getEmail(); } catch (e) { email = ''; }
+  return String(email || '').toLowerCase();
+}
+
+// ================================================================ bills: the PC bridge queue
+
+function handleBillsQueue_(p) {
+  var projectId = PropertiesService.getScriptProperties().getProperty('BRIDGE_PROJECT_ID');
+  if (projectId && p.projectId && p.projectId !== projectId) {
+    throw new Error('This sheet is connected to a different bridge project (' + projectId + ')');
+  }
+  var limit = Math.max(1, Math.min(Number(p.limit || 10), 25));
+  var items = [];
+  billRows_().forEach(function (row) {
+    if (items.length >= limit || billValue_(row, 'Status') !== 'APPROVED') return;
+    var raw = billValue_(row, 'Approval Snapshot');
+    if (!raw) return;
+    try { items.push(JSON.parse(raw)); } catch (e) { /* a damaged snapshot is never sent */ }
+  });
+  return { result: items.length + ' approved bill(s)', items: items };
+}
+
+function handleBillsResult_(p) {
+  var result = p.result || {};
+  var requestId = String(result.requestId || '');
+  var rows = billRows_();
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (billValue_(row, 'Request ID') !== requestId) continue;
+    if (billValue_(row, 'Payload Hash') !== result.payloadHash) throw new Error('Result does not match the approved bill ' + requestId);
+    var posted = result.result === 'POSTED';
+    var expected = posted ? 'POSTED' : 'NEEDS CORRECTION';
+    var current = billValue_(row, 'Status');
+    if (current === expected || (posted && current === 'PAID')) return { requestId: requestId, status: expected, result: 'already recorded' };
+    if (current !== 'APPROVED') throw new Error('Bill ' + requestId + ' is ' + current + ', not APPROVED');
+    setBill_(row, 'Status', expected);
+    if (posted) {
+      setBill_(row, 'AppFolio Bill ID', result.appfolioBillId);
+      setBill_(row, 'AppFolio Bill Link', result.appfolioBillLink);
+      setBill_(row, 'Payment Status', 'Waiting for payment');
+      setBill_(row, 'Notes / Error', 'Entered in AppFolio');
+    } else {
+      setBill_(row, 'Notes / Error', String(result.error || 'The bridge could not enter this bill').slice(0, 1000));
+    }
+    writeBillRow_(i, row);
+    var cfg = settings_();
+    var to = cfg.billNotify.length ? cfg.billNotify : alertTo_(cfg);
+    deliver_(cfg, to, (posted ? 'Bill entered in AppFolio: ' : 'Bill needs correction: ') + requestId,
+      '<p>' + esc_(requestId) + ' - ' + esc_(billValue_(row, 'Payee')) + ' - ' + esc_(billValue_(row, 'Amount')) + '</p>' +
+      (posted ? '<p><a href="' + esc_(result.appfolioBillLink) + '">Open the bill in AppFolio</a></p>'
+              : '<p>' + esc_(result.error) + '</p><p>Fix it with Bills &gt; Copy selected request to a new row.</p>'));
+    return { requestId: requestId, status: expected, result: expected };
+  }
+  throw new Error('Bill ' + requestId + ' is not in the sheet');
+}
+
+function handleBillsPayment_(p) {
+  var rows = billRows_(), updated = 0, notes = [];
+  var labels = { payment_confirmed: 'Paid', payment_pending: 'Waiting for payment', payment_expired: 'Not paid after 7 days', payment_review: 'Needs a look' };
+  (p.events || []).forEach(function (ev) {
+    for (var i = 0; i < rows.length; i++) {
+      if (billValue_(rows[i], 'Request ID') !== ev.requestId) continue;
+      setBill_(rows[i], 'Payment Status', (labels[ev.status] || ev.status) + (ev.detail ? ': ' + String(ev.detail).slice(0, 200) : ''));
+      if (ev.status === 'payment_confirmed') setBill_(rows[i], 'Status', 'PAID');
+      writeBillRow_(i, rows[i]);
+      updated++;
+      if (ev.status !== 'payment_pending') notes.push(ev.requestId + ': ' + (labels[ev.status] || ev.status));
+    }
+  });
+  if (notes.length) {
+    var cfg = settings_();
+    deliver_(cfg, cfg.billNotify.length ? cfg.billNotify : alertTo_(cfg), 'Bill payments: ' + notes.length + ' update(s)',
+      '<ul>' + notes.map(function (n) { return '<li>' + esc_(n) + '</li>'; }).join('') + '</ul>');
+  }
+  return { result: updated + ' payment update(s)' };
+}
+
+// ================================================================ bills: incoming emails
 
 function promptGeminiKey() {
+  renewalRequireBound_();
   var ui = SpreadsheetApp.getUi();
   var props = PropertiesService.getScriptProperties();
   var has = !!props.getProperty('GEMINI_API_KEY');
@@ -1174,6 +1808,84 @@ function promptGeminiKey() {
   ui.alert(key.getResponseText().trim() ? 'Gemini key saved. Reminders will now use AI wording.' : 'Gemini key removed.');
 }
 
+function checkBillEmails() {
+  renewalRequireBound_();
+  var cfg = settings_();
+  if (!cfg.billSearch) return 0;
+  var label = GmailApp.getUserLabelByName('AppFolio/Bill imported') || GmailApp.createLabel('AppFolio/Bill imported');
+  var threads = GmailApp.search(cfg.billSearch + ' -label:"AppFolio/Bill imported"', 0, 20);
+  var created = [];
+  threads.forEach(function (thread) {
+    var msg = thread.getMessages()[0];
+    var row = []; for (var i = 0; i < BILL_HEADERS.length; i++) row.push('');
+    var requestId = newRequestId_();
+    setBill_(row, 'Request ID', requestId);
+    setBill_(row, 'Status', 'NEEDS REVIEW');
+    setBill_(row, 'Received', msg.getDate());
+    setBill_(row, 'From', msg.getFrom());
+    setBill_(row, 'Email subject', msg.getSubject());
+    setBill_(row, 'Reimbursable', false);
+    var attachment = msg.getAttachments().filter(function (a) { return /pdf|image/i.test(a.getContentType()); })[0];
+    var receipt = attachment ? saveReceipt_(attachment, requestId) : 'https://mail.google.com/mail/u/0/#all/' + thread.getId();
+    setBill_(row, 'Receipt Link', receipt);
+    var notes = 'From email; check every field before approving';
+    try { notes = prefillWithGemini_(row, msg, attachment) || notes; } catch (err) { notes = 'Auto-fill failed (' + err.message + '); fill in by hand'; }
+    setBill_(row, 'Notes / Error', notes);
+    setBill_(row, 'Last Updated', new Date());
+    billSheet_().appendRow(row);
+    thread.addLabel(label);
+    created.push(requestId + ' - ' + msg.getSubject());
+  });
+  if (created.length) {
+    deliver_(cfg, cfg.billNotify.length ? cfg.billNotify : alertTo_(cfg), created.length + ' new bill request(s) to review',
+      '<p>New in the <b>' + TAB.bills + '</b> tab of ' + esc_(SpreadsheetApp.getActive().getName()) + ':</p><ul>' +
+      created.map(function (c) { return '<li>' + esc_(c) + '</li>'; }).join('') + '</ul>' +
+      '<p><a href="' + esc_(SpreadsheetApp.getActive().getUrl()) + '">Open the sheet</a>, check each row, then Bills &gt; Approve selected request.</p>');
+  }
+  return created.length;
+}
+
+function saveReceipt_(attachment, requestId) {
+  var props = PropertiesService.getScriptProperties();
+  var folderId = props.getProperty('RECEIPT_FOLDER_ID');
+  var folder;
+  try { folder = folderId ? DriveApp.getFolderById(folderId) : null; } catch (e) { folder = null; }
+  if (!folder) { folder = DriveApp.createFolder('AppFolio Bill Receipts'); props.setProperty('RECEIPT_FOLDER_ID', folder.getId()); }
+  var file = folder.createFile(attachment.copyBlob().setName(requestId + ' - ' + attachment.getName()));
+  return file.getUrl();
+}
+
+function prefillWithGemini_(row, msg, attachment) {
+  var key = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!key) return '';
+  var prompt = 'Read this bill, invoice, receipt or reimbursement request. Extract only values that are clearly visible. ' +
+    'Email subject: ' + msg.getSubject() + '\nEmail body: ' + msg.getPlainBody().slice(0, 4000) + '\n' +
+    'Return one JSON object with keys expenseVendor (who should be paid or who was paid), amount (number), ' +
+    'transactionDate (YYYY-MM-DD), description (short), propertyHint (address if stated), ' +
+    'requestType ("reimbursement" if someone already paid and wants to be paid back, else "vendor_payment"). ' +
+    'Use "" for anything not clearly supported. Never guess.';
+  var parts = [{ text: prompt }];
+  if (attachment) parts.push({ inline_data: { mime_type: attachment.getContentType(), data: Utilities.base64Encode(attachment.getBytes()) } });
+  var res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(key), {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    payload: JSON.stringify({ contents: [{ parts: parts }], generationConfig: { responseMimeType: 'application/json' } })
+  });
+  if (res.getResponseCode() !== 200) throw new Error('Gemini HTTP ' + res.getResponseCode());
+  var body = JSON.parse(res.getContentText());
+  var text = body.candidates && body.candidates[0].content.parts[0].text;
+  var f = JSON.parse(text);
+  if (f.expenseVendor) setBill_(row, 'Expense Vendor', String(f.expenseVendor).slice(0, 90));
+  if (f.amount && amountCents_(f.amount) !== null) setBill_(row, 'Amount', Number(String(f.amount).replace(/[$,]/g, '')));
+  if (f.transactionDate && isoDate_(f.transactionDate)) setBill_(row, 'Bill Date', f.transactionDate);
+  if (f.description) setBill_(row, 'Description of Work', String(f.description).slice(0, 1000));
+  if (f.requestType === 'reimbursement') setBill_(row, 'Reimbursable', true);
+  if (f.propertyHint) {
+    var hint = normalize_(f.propertyHint);
+    var props = table_(TAB.properties).filter(function (p) { return hint && normalize_(p.property).indexOf(hint) === 0; });
+    if (props.length === 1) setBill_(row, 'Property', props[0].property);
+  }
+  return 'Pre-filled by Gemini from the email; check every field before approving';
+}
 
 // ================================================================ email
 
@@ -1240,7 +1952,7 @@ function linkOrText_(url) { return /^https:\/\/[^\s"<>]+$/.test(url || '') ? '<a
 function log_(row) { (SpreadsheetApp.getActive().getSheetByName(TAB.log) || ensureTab_(TAB.log, ['When', 'Unit', 'To', 'Reminder #', 'Result', 'Detail'])).appendRow(row); }
 function splitEmails_(v) { return String(v || '').split(/[,;\s]+/).filter(function (e) { return e.indexOf('@') > 0; }); }
 function collapse_(v) { return String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); }
-/** "24 Hawthorn Ave, - First Floor" -> "24 hawthorn|first floor": house number + street word, plus the unit if there is one. */
+/** "24 Locust Ave, - First Floor" -> "24 locust|first floor": house number + street word, plus the unit if there is one. */
 function normalize_(v) {
   var words = function (s) {
     return String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ')

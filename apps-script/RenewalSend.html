@@ -1,0 +1,23 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+body{margin:0;font:14px/1.6 Arial,sans-serif;color:#233247}header{padding:22px 26px;background:#1f3864;color:white}h1{margin:0;font-size:21px}main{padding:22px 26px}.summary{background:#f2f5f9;border-radius:8px;padding:15px 18px;margin:16px 0}.warning{background:#fff5dd;border:1px solid #e5cb86;color:#785618;padding:14px 18px;border-radius:8px;margin:16px 0}p{margin:0 0 12px}.actions{display:flex;justify-content:flex-end;gap:10px;margin-top:24px}button{font:600 14px Arial;padding:12px 18px;border-radius:6px;cursor:pointer;border:1px solid #cbd4e1;background:#fff;color:#233247}button.primary{background:#1f3864;color:white;border-color:#1f3864}button:disabled{opacity:.6;cursor:wait}button:focus-visible{outline:3px solid #86afe7;outline-offset:3px}#result{margin:16px 0 0;white-space:pre-wrap}small{color:#66768a}
+</style></head><body><header><h1>Send renewal review</h1></header><main>
+<p>Generate the lease-expiration summary and a Review renewals link.</p>
+<div class="summary"><b id="month"></b><br><span id="count"></span><br><span id="recipients"></span></div>
+<div id="warning" class="warning" hidden></div><p id="last"></p>
+<small>This sends the renewal review email. Decisions and new rent amounts are saved when the review page is submitted.</small>
+<div class="actions"><button id="cancel" type="button">Cancel</button><button id="send" class="primary" type="button">Send email</button></div>
+<p id="result" role="status" aria-live="polite"></p>
+</main><script>
+const model=__RENEWAL_SEND_MODEL__;
+document.getElementById('month').textContent=model.label+' expirations';
+document.getElementById('count').textContent=model.count+' properties, grouped by owner';
+document.getElementById('recipients').textContent='To: '+model.to+(model.test?' (TEST MODE)':'');
+document.getElementById('last').textContent=model.lastText;
+const send=document.getElementById('send'),cancel=document.getElementById('cancel'),result=document.getElementById('result');
+if(model.warning){const warning=document.getElementById('warning');warning.hidden=false;warning.textContent=model.warning;send.textContent='Send anyway';}
+cancel.onclick=()=>google.script.host.close();
+send.onclick=()=>{send.disabled=true;cancel.disabled=true;result.textContent='Generating and sending…';
+google.script.run.withSuccessHandler(message=>{result.textContent=message;send.hidden=true;cancel.disabled=false;cancel.textContent='Close';})
+.withFailureHandler(error=>{result.textContent=error.message||String(error);send.hidden=true;cancel.disabled=false;cancel.textContent='Close';})
+.sendRenewalReviewConfirmed(model.token);};
+</script></body></html>
