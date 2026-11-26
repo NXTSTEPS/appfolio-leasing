@@ -120,7 +120,7 @@ function renewalReviewPage_(token, message, error) {
     var answers = r[9] ? JSON.parse(r[9]) : [];
     var rows = batch.rows.map(function (item, i) {
       return {unit:item.unit, owner:item.owner, end:fmt_(item.end),
-        decision:answers[i] ? answers[i].decision : '', amount:answers[i] ? answers[i].amount : ''};
+        decision:answers[i] ? answers[i].decision : '', amount:answers[i] ? answers[i].amount : '', notes:answers[i] ? (answers[i].notes || '') : ''};
     });
     var closed = r[7] === 'SUBMITTED';
     var savedMessage = closed ? (r[10] === 'QUEUED' ? 'Decisions saved to Lease Tracker. The summary is queued for Tzipora’s account to send, usually within one minute.' : r[10] === 'SENT' ? 'Decisions saved to Lease Tracker. The summary was emailed to Jacob and Tzipora.' :
@@ -144,7 +144,11 @@ function renewalValidatedAnswers_(batch, params) {
     if (decision !== 'Yes' && decision !== 'No') throw new Error('Choose Yes or No for ' + r.unit + '.');
     if (decision === 'Yes' && (!/^\d+(\.\d{1,2})?$/.test(amount) || Number(amount) <= 0 || Number(amount) > 1000000))
       throw new Error('Enter a valid monthly rent for ' + r.unit + '.');
-    return {unit:r.unit, owner:r.owner, end:r.end, decision:decision, amount:decision === 'Yes' ? Number(amount) : ''};
+    var notes = decision === 'No' ? String(params['notes_' + i] || '').trim() : '';
+    if (notes.length > 1000) throw new Error('Keep notes under 1,000 characters for ' + r.unit + '.');
+    var answer = {unit:r.unit, owner:r.owner, end:r.end, decision:decision, amount:decision === 'Yes' ? Number(amount) : ''};
+    if (notes) answer.notes = notes;
+    return answer;
   });
 }
 
@@ -155,6 +159,8 @@ function submitRenewalReview_(params) {
     return renewalReviewPage_(params.token, receipt.message, !receipt.saved && !receipt.test);
   } catch (err) { return renewalReviewPage_(params.token, err.message, true); }
 }
+
+function renewalResponseValue_(answer) { return answer.decision === 'Yes' ? answer.amount : (answer.notes || ''); }
 
 function renewalSaveReceipt_(batch) {
   var r = batch.record, state = r[10];
@@ -203,8 +209,12 @@ function saveRenewalReview(params) {
         index = tracker.length; tracker.push(row);
         sheet.getRange(index + 2, 1, 1, row.length).setValues([row]);
       }
-      var response = [answer.decision, answer.amount, stamp, record[0]];
+      var response = [answer.decision, answer.decision === 'Yes' ? answer.amount : '', stamp, record[0]];
       sheet.getRange(index + 2, 22, 1, 4).setValues([response]);
+      // Rich text stores notes literally, even when they start with an equals sign.
+      if (answer.decision === 'No' && answer.notes)
+        sheet.getRange(index + 2, 23).setRichTextValue(SpreadsheetApp.newRichTextValue().setText(answer.notes).build());
+      response[1] = renewalResponseValue_(answer);
       tracker[index] = tracker[index].slice();
       response.forEach(function (v, i) { tracker[index][21 + i] = v; });
     });
@@ -212,7 +222,7 @@ function saveRenewalReview(params) {
     var persisted = trackerRows_(sheet);
     answers.forEach(function (answer) {
       var matches = renewalTrackerMatches_(persisted, answer), row = matches.length === 1 ? persisted[matches[0]] : null;
-      if (!row || row[21] !== answer.decision || String(row[22]) !== String(answer.amount) || row[24] !== record[0])
+      if (!row || row[21] !== answer.decision || String(row[22]) !== String(renewalResponseValue_(answer)) || row[24] !== record[0])
         throw new Error('Save could not be verified for ' + answer.unit + '. Your answers are retained; please retry.');
     });
     record[7] = 'SUBMITTED'; record[8] = stamp.toISOString(); record[9] = JSON.stringify(answers); record[10] = renewalOwnerReady_() ? 'QUEUED' : 'SENDING';
@@ -249,13 +259,13 @@ function renewalResponseSummary_(label, answers) {
     if (last !== r.owner) {
       if (last !== null) html += '</table>';
       html += '<h3 style="color:#1f3864">' + esc_(r.owner) + '</h3><table style="width:100%;border-collapse:collapse"><tr style="background:#eef2f6">' +
-        '<th style="text-align:left;padding:10px">Property</th><th style="text-align:left;padding:10px">Renew?</th><th style="text-align:left;padding:10px">New monthly rent</th></tr>';
+        '<th style="text-align:left;padding:10px">Property</th><th style="text-align:left;padding:10px">Renew?</th><th style="text-align:left;padding:10px">New monthly rent / Notes</th></tr>';
       plain += '\nOwner: ' + r.owner + '\n'; last = r.owner;
     }
-    var rent = r.decision === 'Yes' ? usd_(r.amount) : '—';
+    var rent = r.decision === 'Yes' ? usd_(r.amount) : (r.notes || '—');
     html += '<tr><td style="padding:10px;border-bottom:1px solid #eee">' + esc_(r.unit) + '</td><td style="padding:10px;border-bottom:1px solid #eee">' +
       r.decision + '</td><td style="padding:10px;border-bottom:1px solid #eee">' + esc_(rent) + '</td></tr>';
-    plain += r.unit + ' | Renew: ' + r.decision + ' | New monthly rent: ' + rent + '\n';
+    plain += r.unit + ' | Renew: ' + r.decision + (r.decision === 'Yes' ? ' | New monthly rent: ' : ' | Notes: ') + rent + '\n';
   });
   if (last !== null) html += '</table>';
   html += '<p style="color:#66768a;font-size:13px">These are internal leasing instructions. AppFolio leases and tenant notices have not been sent or changed.</p></div></div>';

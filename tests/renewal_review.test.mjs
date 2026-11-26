@@ -7,9 +7,9 @@ function fixture({owner=true,test=false,mailError=false,writeError=false,readErr
  const items=[{unit:'Example A',owner:'Owner',end:'2026-12-31',base:['','','','']},{unit:'Example B',owner:'Owner',end:'2026-12-31',base:['','','','']}];
  const rows=items.map(r=>{const a=Array(25).fill('');a[1]=r.unit;a[7]=r.end;return a;});
  const mails=[];let writes=0,fail=writeError,flushes=0;
- const sheet={getRange(row,col,n,w){return {setValues(values){if(fail&&++writes===2){fail=false;throw Error('interrupted');} for(let i=0;i<n;i++)for(let j=0;j<w;j++)rows[row-2+i][col-1+j]=values[i][j];}};}};
+ const sheet={getRange(row,col,n=1,w=1){return {setValues(values){if(fail&&++writes===2){fail=false;throw Error('interrupted');} for(let i=0;i<n;i++)for(let j=0;j<w;j++)rows[row-2+i][col-1+j]=values[i][j];},setRichTextValue(value){rows[row-2][col-1]=value.text;}};}};
  const batchSheet={getRange(row,col,n=1,w=1){return {setValues(v){record=v[0].slice();},setValue(v){record[col-1]=v;}};}};
- const c=vm.createContext({console:{error(){}},LockService:{getScriptLock:()=>({waitLock(){},releaseLock(){}})},SpreadsheetApp:{flush(){flushes++;}},GmailApp:{sendEmail(...args){if(mailError)throw Error('mail denied');mails.push(args);}},RENEWAL_TO:['jacob@westmarq.com','tzipora@westmarq.com'],TAB:{tracker:'Lease Tracker'},C:{unit:1,oldEnd:7,owner:20,status:0},Date,JSON});
+ const c=vm.createContext({console:{error(){}},LockService:{getScriptLock:()=>({waitLock(){},releaseLock(){}})},SpreadsheetApp:{flush(){flushes++;},newRichTextValue(){return {setText(text){this.text=text;return this;},build(){return {text:this.text};}};}},GmailApp:{sendEmail(...args){if(mailError)throw Error('mail denied');mails.push(args);}},RENEWAL_TO:['jacob@westmarq.com','tzipora@westmarq.com'],TAB:{tracker:'Lease Tracker'},C:{unit:1,oldEnd:7,owner:20,status:0},Date,JSON});
  vm.runInContext(source,c);
  c.findRenewalReview_=()=>({record:record.slice(),rows:items,sheet:batchSheet,index:2});
  c.renewalSS_=()=>({getSheetByName:()=>sheet});c.renewalCandidates_=()=>items;
@@ -37,13 +37,13 @@ class Element {
  append(...nodes){this.children.push(...nodes);}
  setAttribute(k,v){this.attrs[k]=v;} removeAttribute(k){delete this.attrs[k];}
  addEventListener(k,v){this.listeners[k]=v;} focus(){}
- querySelectorAll(tag){return this.children.flatMap(n=>[...(n.tag===tag?[n]:[]),...n.querySelectorAll(tag)]);}
+ querySelectorAll(tag){return this.children.flatMap(n=>[...(tag.split(',').includes(n.tag)?[n]:[]),...n.querySelectorAll(tag)]);}
 }
 const html=fs.readFileSync(new URL('../apps-script/RenewalReview.html',import.meta.url),'utf8');
 const script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const root=new Element('main');let success,failure,submitted;
 const runner={withSuccessHandler(f){success=f;return this;},withFailureHandler(f){failure=f;return this;},saveRenewalReview(p){submitted=p;}};
-const ui=vm.createContext({document:{getElementById:()=>root,createElement:tag=>new Element(tag)},FormData:class {constructor(form){this.form=form;}entries(){return this.form.querySelectorAll('input').filter(i=>i.name&&!i.disabled&&(i.type!=='radio'||i.checked)).map(i=>[i.name,i.value]);}},google:{script:{run:runner}},setTimeout:()=>1,clearTimeout(){},console});
+const ui=vm.createContext({document:{getElementById:()=>root,createElement:tag=>new Element(tag)},FormData:class {constructor(form){this.form=form;}entries(){return this.form.querySelectorAll('input,textarea').filter(i=>i.name&&!i.disabled&&(i.type!=='radio'||i.checked)).map(i=>[i.name,i.value]);}},google:{script:{run:runner}},setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(script.replace('__RENEWAL_BOOTSTRAP__',JSON.stringify({label:'December 2026',token:'test-token',rows:[{unit:'Example',owner:'Owner',end:'Dec 31, 2026',decision:'Yes',amount:1250}]})),ui);
 const form=root.querySelectorAll('form')[0],button=form.querySelectorAll('button')[0],rent=form.querySelectorAll('input').find(i=>i.name==='rent_0');
 let prevented=false;form.listeners.submit({preventDefault(){prevented=true;}});assert.equal(prevented,true);assert.equal(form.inert,true);assert.equal(submitted.rent_0,1250);assert.equal(button.disabled,true);
@@ -58,3 +58,18 @@ x.c.PropertiesService={getScriptProperties:()=>({setProperty:(k,v)=>health[k]=v}
 x.c.processOwnerRenewalMail();assert.equal(x.record()[10],'SENT');assert.equal(x.mails.length,1);assert.match(x.mails[0][0],/tzipora@westmarq.com/);assert.equal(x.mails[0][3].replyTo,'tzipora@westmarq.com');assert.ok(health.RENEWAL_OWNER_LAST_RUN);
 x.c.processOwnerRenewalMail();assert.equal(x.mails.length,1);ownerRun=false;x.c.processOwnerRenewalMail();assert.equal(x.mails.length,1);
 console.log('Owner worker regression passed: queued summary sent to Tzipora, correct sender identity, no duplicate.');
+
+// Notes share the monthly-rent column for No decisions, without becoming formulas.
+x=fixture();receipt=x.c.saveRenewalReview({...x.params,notes_1:'CPI increase only'});assert.equal(x.rows[1][22],'CPI increase only');assert.equal(JSON.parse(x.record()[9])[1].notes,'CPI increase only');assert.equal(receipt.saved,true);
+x=fixture();x.c.saveRenewalReview({...x.params,notes_1:'=1+1'});assert.equal(x.rows[1][22],'=1+1');
+x=fixture();assert.throws(()=>x.c.saveRenewalReview({...x.params,notes_1:'x'.repeat(1001)}),/1,000/);assert.equal(x.record()[7],'OPEN');
+x=fixture();x.c.saveRenewalReview({...x.params,rent_0:'0.05',notes_0:'Ignored for Yes'});assert.equal(x.rows[0][22],0.05);assert.equal(JSON.parse(x.record()[9])[0].notes,undefined);
+const summaryCtx=vm.createContext({esc_:s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'),usd_:n=>'$'+Number(n).toFixed(2)});vm.runInContext(source,summaryCtx);
+const msg=summaryCtx.renewalResponseSummary_('December',[{unit:'Example',owner:'Owner',decision:'No',notes:'CPI <review>'}]);assert.match(msg.body,/Notes: CPI <review>/);assert.match(msg.html,/CPI &lt;review&gt;/);
+console.log('Notes regression passed: rent-column storage, literal text, optional notes, limits, summary, and $0.05 rent.');
+
+const rootNo=new Element('main');ui.document.getElementById=()=>rootNo;
+vm.runInContext(script.replace('__RENEWAL_BOOTSTRAP__',JSON.stringify({label:'December 2026',token:'test-token',rows:[{unit:'Example',owner:'Owner',end:'Dec 31, 2026',decision:'No',notes:'CPI'}]})).replace(/const /g,'var ').replace(/let /g,'var '),vm.createContext({...ui}));
+const noForm=rootNo.querySelectorAll('form')[0],noteBox=noForm.querySelectorAll('textarea')[0];assert.equal(noteBox.disabled,false);assert.equal(noteBox.value,'CPI');assert.equal(noForm.querySelectorAll('input').find(i=>i.name==='rent_0').disabled,true);
+noForm.listeners.submit({preventDefault(){}});assert.equal(submitted.notes_0,'CPI');assert.equal(submitted.rent_0,undefined);
+console.log('No-decision client regression passed: optional notes appear beside rent and submit correctly.');
