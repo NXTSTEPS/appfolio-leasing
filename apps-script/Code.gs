@@ -17,7 +17,7 @@
  * Install: apps-script/README.md. Version history: see VERSION below.
  */
 
-var VERSION = '2.7.2';  // Monthly renewals and scoped renewal review responses
+var VERSION = '2.7.3';  // Verified lease execution and working list
 var AI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';   // used when the chosen model is overloaded
 // One run (a sync or a menu click) is one script execution, so these reset every time.
 var RUN_STARTED_ = Date.now();
@@ -39,6 +39,8 @@ function onOpen() {
     .addItem('Send due reminders now', 'sendDueReminders')
     .addItem('Email me a sample reminder for the selected row', 'sampleReminder')
     .addItem('Send leasing summary now', 'sendSummary')
+    .addItem('Set up lease working list', 'setupLeaseWorkingList')
+    .addItem('Verify execution for selected lease', 'verifySelectedLeaseExecution')
     .addItem('Save Gemini API key (AI wording)', 'promptGeminiKey')
     .addSeparator()
     .addSubMenu(ui.createMenu('Bills')
@@ -61,6 +63,7 @@ function onOpen() {
 var TAB = {
   settings: 'Settings',
   tracker: 'Lease Tracker',
+  leaseWorking: 'Lease Working List',
   log: 'Reminder Log',
   bills: 'Bill Requests',
   moveouts: 'Move-outs',
@@ -191,12 +194,13 @@ var TRACKER_HEADERS = ['Status', 'Unit / Property', 'Tenant names', 'Tenant emai
   'New lease starts', 'Old lease ends', 'Reminders sent', 'Last reminder', 'Signed on', 'Notes',
   'AppFolio resent on', 'AppFolio lease ID', 'Signature status', 'Reminders go to', 'Text to send', 'Reminder facts',
   'Language', 'Owner', 'Last rent increase', 'Increase due',
-  'Renewal decision', 'Renewal monthly rent', 'Renewal response on', 'Renewal review ID'];
+  'Renewal decision', 'Renewal monthly rent', 'Renewal response on', 'Renewal review ID',
+  'Verified lease ID', 'Execution verified at', 'Execution evidence'];
 var C = { status: 0, unit: 1, names: 2, emails: 3, sent: 4, newStart: 5, oldEnd: 6, count: 7, last: 8,
           signed: 9, notes: 10, resent: 11, docId: 12, signers: 13, remind: 14, text: 15, facts: 16, lang: 17,
-          owner: 18, lastIncrease: 19, increaseDue: 20 };
+          owner: 18, lastIncrease: 19, increaseDue: 20, verifiedLeaseId: 25, verifiedAt: 26, executionEvidence: 27 };
 var LANGUAGES = ['English', 'Spanish'];
-var TRACKER_STATUSES = ['Out for signing', 'Ready to countersign', 'Renewal due', 'Month-to-month', 'Signed', 'Paused', 'Cancelled'];
+var TRACKER_STATUSES = ['Out for signing', 'Ready to countersign', 'Renewal due', 'Month-to-month', 'Signed', 'Needs execution review', 'Fully executed', 'Paused', 'Cancelled'];
 
 var BILL_HEADERS = ['Request ID', 'Status', 'Received', 'From', 'Email subject', 'Reimbursable',
   'Expense Vendor', 'Payee', 'Property', 'GL Account', 'Amount', 'Bill Date', 'Due Date',
@@ -234,8 +238,7 @@ function setup() {
 
   ensureTab_(TAB.tracker, TRACKER_HEADERS, 1);
   var tracker = ss.getSheetByName(TAB.tracker);
-  tracker.getRange(2, 1, 999, 1).setDataValidation(
-    SpreadsheetApp.newDataValidation().requireValueInList(TRACKER_STATUSES, true).build());
+  applyLeaseStatusValidation_(tracker);
   tracker.hideColumns(C.facts + 1); // machine-readable; "Reminders go to" and "Text to send" are the readable version
   // Blank means English. AppFolio doesn't record a tenant's language, so staff pick Spanish here.
   tracker.getRange(2, C.lang + 1, 999, 1).setDataValidation(
@@ -548,6 +551,10 @@ function syncTrackerFromBridge_(leases, today) {
     }
     var r = rows[i];
     if (r[C.status] !== 'Paused' && r[C.status] !== 'Cancelled') r[C.status] = l.status || 'Out for signing';
+    if (r[C.verifiedAt] || r[C.verifiedLeaseId] || r[C.executionEvidence]) {
+      r[C.notes] = appendNote_(r[C.notes], 'Execution verification reopened: AppFolio lists the document as pending again. Prior evidence: ' + String(r[C.executionEvidence] || 'not recorded'));
+      r[C.verifiedLeaseId] = r[C.verifiedAt] = r[C.executionEvidence] = '';
+    }
     r[C.unit] = r[C.unit] || l.unit;
     if (l.names) r[C.names] = l.names;
     if (l.emails) r[C.emails] = l.emails;
@@ -568,14 +575,108 @@ function syncTrackerFromBridge_(leases, today) {
   });
   rows.forEach(function (r) {
     if (!r[C.docId] || live[String(r[C.docId])]) return;
-    if (r[C.status] === 'Out for signing' || r[C.status] === 'Ready to countersign') {
-      r[C.status] = 'Signed'; r[C.signed] = today;
-      r[C.notes] = appendNote_(r[C.notes], 'Closed: no longer pending in AppFolio (signed or cancelled there)');
-      lines.push(r[C.unit] + ': closed (no longer pending in AppFolio)');
+    if (r[C.status] === 'Out for signing' || r[C.status] === 'Ready to countersign' ||
+        r[C.status] === 'Signed' || (r[C.status] === 'Fully executed' && !verifiedLeaseExecution_(r))) {
+      r[C.status] = 'Needs execution review';
+      r[C.notes] = appendNote_(r[C.notes], 'Not in AppFolio pending lists; verify all signatures or cancellation on this exact lease');
+      lines.push(r[C.unit] + ': needs execution review (not in pending lists)');
     }
   });
   writeTrackerRows_(sheet, rows);
   return lines;
+}
+
+function applyLeaseStatusValidation_(sheet) {
+  sheet.getRange(2, 1, sheet.getMaxRows() - 1, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(TRACKER_STATUSES, true).build());
+}
+
+function verifiedLeaseExecution_(r) {
+  var id = String(r[C.docId] || '');
+  return r[C.status] === 'Fully executed' && /^\d+$/.test(id) &&
+    id === String(r[C.verifiedLeaseId] || '') && !!asDate_(r[C.verifiedAt]) &&
+    !!String(r[C.executionEvidence] || '').trim();
+}
+
+/** Install a non-destructive view. Edit and review the original Lease Tracker, not this view. */
+function setupLeaseWorkingList() {
+  renewalRequireBound_();
+  var ss = SpreadsheetApp.getActive();
+  var tracker = ensureTab_(TAB.tracker, TRACKER_HEADERS, 1);
+  var headers = tracker.getRange(1, 1, 1, TRACKER_HEADERS.length).getValues()[0];
+  if (headers[12] !== TRACKER_HEADERS[12] || headers.slice(25).join('|') !== TRACKER_HEADERS.slice(25).join('|')) {
+    throw new Error('Lease Tracker columns do not match the execution-review layout.');
+  }
+  var v = ss.getSheetByName(TAB.leaseWorking);
+  var marker = 'Working view only. Edit and verify rows in Lease Tracker.';
+  if (v && v.getLastRow() && String(v.getRange(1, 1).getValue()) !== marker) {
+    throw new Error('Lease Working List already exists with other content; no view was overwritten.');
+  }
+  if (!v) v = ss.insertSheet(TAB.leaseWorking);
+  applyLeaseStatusValidation_(tracker);
+  v.getRange(1, 1).setValue(marker);
+  var s = "'Lease Tracker'!";
+  var verified = '(' + s + 'A2:A="Fully executed")*REGEXMATCH(TO_TEXT(' + s + 'M2:M),"^[0-9]+$")' +
+    '*(TO_TEXT(' + s + 'M2:M)=TO_TEXT(' + s + 'Z2:Z))*ISNUMBER(' + s + 'AA2:AA)' +
+    '*(LEN(TRIM(' + s + 'AB2:AB))>0)';
+  if (v.getMaxRows() < tracker.getMaxRows() + 1) {
+    v.insertRowsAfter(v.getMaxRows(), tracker.getMaxRows() + 1 - v.getMaxRows());
+  }
+  v.getRange(2, 1, 1, 25).setValues([headers.slice(0, 25)]).setFontWeight('bold');
+  v.getRange(3, 1).setFormula('=ARRAYFORMULA(IFNA(FILTER(' + s + 'A2:Y,' +
+    s + 'B2:B<>"",(' + verified + ')=0),"No open rows"))');
+  v.setFrozenRows(2);
+  v.hideColumns(C.facts + 1);
+}
+
+function recordLeaseExecution_(r, expectedId, evidence, verifiedAt) {
+  if (!/^\d+$/.test(expectedId) || String(r[C.docId] || '') !== expectedId ||
+      ['Needs execution review', 'Signed'].indexOf(r[C.status]) < 0) return false;
+  evidence = String(evidence || '').trim();
+  if (!/^https:\/\/(?:[a-z0-9-]+\.appfolio\.com\/lease_documents\/\d+(?:[?#].*)?|drive\.google\.com\/file\/d\/[a-z0-9_-]+\/view(?:[?#].*)?)$/i.test(evidence)) return false;
+  if (/\.appfolio\.com\//i.test(evidence) &&
+      String(evidence.match(/\/lease_documents\/(\d+)/i)[1]) !== expectedId) return false;
+  r[C.status] = 'Fully executed';
+  r[C.verifiedLeaseId] = expectedId;
+  r[C.verifiedAt] = verifiedAt;
+  r[C.executionEvidence] = evidence;
+  return true;
+}
+
+/** Human review fallback: the current bridge does not expose final execution evidence. */
+function verifySelectedLeaseExecution() {
+  renewalRequireBound_();
+  var sheet = SpreadsheetApp.getActiveSheet();
+  var row = sheet && sheet.getActiveRange() && sheet.getActiveRange().getRow();
+  if (!sheet || sheet.getName() !== TAB.tracker || !(row > 1)) throw new Error('Select a lease in Lease Tracker.');
+  var ss = SpreadsheetApp.getActive();
+  if (!ss.getSheetByName(TAB.leaseWorking)) throw new Error('Set up the Lease Working List first.');
+  var initial = trackerRows_(sheet)[row - 2];
+  var id = initial && String(initial[C.docId] || '');
+  if (!id || ['Needs execution review', 'Signed'].indexOf(initial[C.status]) < 0) {
+    throw new Error('Select an exact lease that needs execution review, not a pending or canceled lease.');
+  }
+  var ui = SpreadsheetApp.getUi();
+  var response = ui.prompt('Verify executed lease #' + id, String(initial[C.unit]) +
+    ': Proceed only after confirming every required tenant signature and the management countersignature on this exact lease. Paste the AppFolio document link or the Drive link to the fully executed PDF.',
+    ui.ButtonSet.OK_CANCEL);
+  if (response.getSelectedButton() !== ui.Button.OK) return;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var rows = trackerRows_(sheet);
+    var matches = rows.map(function (r, i) { return String(r[C.docId] || '') === id ? i : -1; })
+      .filter(function (i) { return i >= 0; });
+    if (matches.length !== 1 || !recordLeaseExecution_(rows[matches[0]], id, response.getResponseText(), new Date())) {
+      throw new Error('Could not verify: check the lease ID, its current status and the evidence link.');
+    }
+    var verified = rows[matches[0]];
+    var at = matches[0] + 2;
+    sheet.getRange(at, C.verifiedLeaseId + 1, 1, 3).setValues([
+      [verified[C.verifiedLeaseId], verified[C.verifiedAt], verified[C.executionEvidence]]
+    ]);
+    sheet.getRange(at, C.status + 1).setValue(verified[C.status]);
+  } finally { lock.releaseLock(); }
 }
 
 function blankTrackerRow_() { var r = []; for (var i = 0; i < TRACKER_HEADERS.length; i++) r.push(''); r[C.count] = 0; return r; }
@@ -846,7 +947,7 @@ function updateTracker_(today) {
 
   rows.forEach(function (r) {
     if (r[C.status] !== 'Out for signing' && r[C.status] !== 'Renewal due') return;
-    // Rows from the PC bridge close when AppFolio's pending list drops them; date matching is for hand-typed rows.
+    // Dates are a heuristic only for hand-typed rows; never use them to verify document execution.
     if (r[C.docId] && r[C.status] === 'Out for signing') return;
     (byUnit[normalize_(r[C.unit])] || []).forEach(function (t) {
       var leaseFrom = asDate_(pick_(t, ['Lease From', 'Lease Start', 'LeaseFrom']));
@@ -862,7 +963,7 @@ function updateTracker_(today) {
   });
 
   var tracked = {};
-  rows.forEach(function (r) { if (r[C.status] !== 'Signed' && r[C.status] !== 'Cancelled') tracked[normalize_(r[C.unit])] = true; });
+  rows.forEach(function (r) { if (r[C.status] !== 'Signed' && r[C.status] !== 'Cancelled' && !verifiedLeaseExecution_(r)) tracked[normalize_(r[C.unit])] = true; });
   var horizon = new Date(today.getTime() + cfg.expiringDays * 86400000);
   tenants.forEach(function (t) {
     var status = String(pick_(t, ['Status', 'Tenant Status'])).toLowerCase();
@@ -1335,7 +1436,12 @@ function sendSummary_(cfg, today) {
   var out = rows.filter(function (r) { return r[C.status] === 'Out for signing'; });
   var counter = rows.filter(function (r) { return r[C.status] === 'Ready to countersign'; });
   var due = rows.filter(function (r) { return r[C.status] === 'Renewal due'; });
-  var signedRecently = rows.filter(function (r) { return r[C.status] === 'Signed' && asDate_(r[C.signed]) && days_(asDate_(r[C.signed]), today) <= 7; });
+  var signedRecently = rows.filter(function (r) {
+    if (!verifiedLeaseExecution_(r)) return false;
+    var age = days_(asDate_(r[C.verifiedAt]), today);
+    return age >= 0 && age <= 7;
+  });
+  var needsExecutionReview = rows.filter(function (r) { return r[C.status] === 'Needs execution review'; });
   var increaseSoon = new Date(today.getTime() + cfg.increaseAhead * 86400000);
   var increases = rows.filter(function (r) {
     var due = asDate_(r[C.increaseDue]);
@@ -1348,7 +1454,7 @@ function sendSummary_(cfg, today) {
   });
   var html = header_('Leasing summary', cfg, today) +
     kpis_([['Waiting for signature', out.length], ['To countersign', counter.length], ['Renewals to start', due.length],
-           ['Signed this week', signedRecently.length], ['Rent increases due', increases.length],
+           ['Execution verified this week', signedRecently.length], ['Rent increases due', increases.length],
            ['Vacant units', vac.length], ['Over $' + cfg.delinquencyMin, delinquent.length]]) +
     section_('Waiting for tenant signature', ['Unit', 'Tenants', 'Sent', 'Days', 'Reminders', 'Next step'], out.map(function (r) {
       var age = r[C.sent] ? days_(asDate_(r[C.sent]), today) : '';
@@ -1367,7 +1473,8 @@ function sendSummary_(cfg, today) {
         return [esc_(r[C.unit]), esc_(r[C.names]), esc_(r[C.owner]), esc_(fmt_(r[C.lastIncrease])),
                 esc_(fmt_(due)) + (due <= today ? ' <b style="color:#b42318">INCREASE DUE</b>' : '')];
       }), true) +
-    section_('Signed in the last 7 days', ['Unit', 'Tenants', 'Signed'], signedRecently.map(function (r) { return [r[C.unit], r[C.names], fmt_(r[C.signed])]; })) +
+    section_('Needs execution review', ['Unit', 'AppFolio lease ID'], needsExecutionReview.map(function (r) { return [r[C.unit], String(r[C.docId])]; })) +
+    section_('Execution verified in the last 7 days', ['Unit', 'Tenants', 'Verified on'], signedRecently.map(function (r) { return [r[C.unit], r[C.names], fmt_(r[C.verifiedAt])]; })) +
     section_('Vacant units', ['Unit', 'Days vacant', 'Rent ready', 'Advertised rent'], vac.slice(0, 40).map(function (v) {
       return [pick_(v, ['Unit', 'Address', 'Property']), pick_(v, ['Days Vacant']), pick_(v, ['Rent Ready']), pick_(v, ['Advertised Rent', 'Rent'])];
     })) +
