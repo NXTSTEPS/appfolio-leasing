@@ -29,12 +29,17 @@ class FakeRange {
     return this;
   }
   getRow() { return this.row; }
+  getValue() { return this.getValues()[0][0]; }
+  setValue(value) { return this.setValues([[value]]); }
+  setFormula(value) { return this.setValue(value); }
   setFontWeight() { return this; }
   setDataValidation() { return this; }
 }
 class FakeSheet {
   constructor(name, data = []) { this.name = name; this.data = data; this.activeRow = 2; this.maxCols = 26; }
   getMaxColumns() { return this.maxCols; }
+  getMaxRows() { return this.maxRows ?? 1000; }
+  insertRowsAfter(after, n) { assert.equal(after, this.getMaxRows()); this.maxRows = after + n; }
   insertColumnsAfter(after, n) { assert.equal(after, this.maxCols); this.maxCols += n; }
   getName() { return this.name; }
   getLastRow() { while (this.data.length && this.data[this.data.length - 1].every((v) => v === '' || v == null)) this.data.pop(); return this.data.length; }
@@ -153,6 +158,7 @@ const rowFor = (unit) => tracker.data.slice(1).find((r) => r[1] === unit);
 assert.equal(rowFor('5 Elm Avenue')[12], '101', 'hand-typed row adopted the AppFolio lease ID');
 assert.equal(rowFor('5 Elm Avenue')[3], 'bo@x.test', 'emails filled from AppFolio');
 assert.equal(rowFor('2 Fir Pl')[0], 'Ready to countersign');
+assert.equal(ctx.verifiedLeaseExecution_(rowFor('2 Fir Pl')), false);
 assert.equal(rowFor('12 Oak Street')[0], 'Renewal due', 'lease ending soon added');
 // Send tenant reminders is NO: nothing to tenants, summary to staff only.
 assert.equal(sent.filter((m) => /Reminder/.test(m.subject)).length, 0);
@@ -189,9 +195,45 @@ post('leasing.sync', later, 'leasing:4');
 assert.ok(sent.length >= 2 && sent.every((m) => m.to === 'alerts@acme.test' && /^\[TEST\]/.test(m.subject)), JSON.stringify(sent.map((m) => [m.to, m.subject])));
 assert.equal(rowFor('5 Elm Avenue')[7], 1, 'test run does not advance the count');
 
-// Lease gone from AppFolio's list -> closed.
-post('leasing.sync', leasingPayload(leases.filter((l) => l.documentId !== '102'), {}), 'leasing:5');
-assert.equal(rowFor('7 Birch Ln')[0], 'Signed');
+// Missing from pending could mean canceled or fully signed: preserve it and do not remind.
+const stillPending = leases.filter((l) => l.documentId !== '102');
+post('leasing.sync', leasingPayload(stillPending, {}), 'leasing:5');
+const missing = rowFor('7 Birch Ln');
+assert.equal(missing[0], 'Needs execution review');
+assert.equal(missing[9], '', 'no fabricated signed date');
+assert.equal(ctx.verifiedLeaseExecution_(missing), false);
+assert.equal(ctx.verifiedLeaseExecution_(rowFor('2 Fir Pl')), false, 'countersign pending stays in view');
+assert.equal(ctx.recordLeaseExecution_(rowFor('2 Fir Pl'), '105', 'https://demo.appfolio.com/lease_documents/105', day(0)), false);
+assert.equal(ctx.recordLeaseExecution_(missing, '102', 'https://demo.appfolio.com/lease_documents/101', day(0)), false);
+assert.equal(ctx.recordLeaseExecution_(missing, '102', 'https://example.test/lease/102', day(0)), false);
+setSetting('Send tenant reminders', 'YES');
+sent.length = 0;
+assert.equal(ctx.runReminders_(false, ctx.settings_(), day(9)).some(line => /7 Birch/.test(line)), false);
+assert.equal(sent.length, 0);
+const legacy = ctx.blankTrackerRow_();
+legacy[0] = 'Signed'; legacy[1] = '9 Legacy Rd'; legacy[12] = '110'; legacy[9] = day(-2);
+tracker.data.push(legacy);
+post('leasing.sync', leasingPayload(stillPending, {}), 'leasing:legacy');
+assert.equal(rowFor('9 Legacy Rd')[0], 'Needs execution review');
+assert.equal(rowFor('9 Legacy Rd')[9].getTime(), day(-2).getTime(), 'preserves historical date, does not rely on it');
+const reviewed = rowFor('7 Birch Ln');
+assert.equal(ctx.recordLeaseExecution_(reviewed, '102', 'https://demo.appfolio.com/lease_documents/102', day(0)), true);
+assert.equal(ctx.verifiedLeaseExecution_(reviewed), true);
+const wrongId = reviewed.slice(); wrongId[25] = '103';
+assert.equal(ctx.verifiedLeaseExecution_(wrongId), false, 'evidence for a different lease does not clear the row');
+const labelOnly = reviewed.slice(); labelOnly[27] = '';
+assert.equal(ctx.verifiedLeaseExecution_(labelOnly), false, 'label alone does not clear the row');
+ctx.setupLeaseWorkingList();
+const view = sheets['Lease Working List'];
+assert.equal(view.data[1][0], 'Status');
+assert.match(view.data[2][0], /FILTER\('Lease Tracker'!A2:Y/);
+assert.match(view.data[2][0], /M2:M\)=TO_TEXT\('Lease Tracker'!Z2:Z/);
+assert.match(view.data[2][0], /AA2:AA/);
+assert.match(view.data[2][0], /AB2:AB/);
+assert.equal(rowFor('7 Birch Ln')[0], 'Fully executed', 'history stays on source sheet');
+post('leasing.sync', leasingPayload(leases, {}), 'leasing:reopened');
+assert.equal(rowFor('7 Birch Ln')[0], 'Out for signing');
+assert.equal(ctx.verifiedLeaseExecution_(rowFor('7 Birch Ln')), false, 'pending again revokes prior confirmation');
 
 
 // ---------------------------------------------------------------- only the tenant who hasn't signed
@@ -204,6 +246,7 @@ setSetting('Reminders signed by', 'Dana');
 sent.length = 0;
 res = post('leasing.sync', leasingPayload(partly, { reminders: true, summary: false }), 'leasing:partly1');
 assert.equal(res.ok, true, res.error);
+assert.equal(ctx.verifiedLeaseExecution_(rowFor('1253 Juniper Street')), false, 'partial signature stays visible');
 assert.deepEqual(sent.map((m) => m.to), ['hannah@x.test'], 'only the unsigned tenant is emailed');
 assert.match(sent[0].opts.htmlBody, /Hi Hannah,/);
 assert.match(sent[0].opts.htmlBody, /Philip has already signed/);

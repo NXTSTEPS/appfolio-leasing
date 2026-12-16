@@ -34,7 +34,7 @@ are never in the zip).
 |---|---|---|
 | **Unsigned-lease reminders** | Reads AppFolio's *Out for Signing* list and emails only the tenants who haven't signed yet, every few days, until the lease is signed. Optional AI wording (Google Gemini) writes each reminder from the lease's real situation, in English or Spanish | Weekdays 9:00 |
 | **Text drafts** | A ready-to-send text message for each reminder, in the Lease Tracker's *Text to send* column | With each reminder |
-| **Leasing summary** | Unsigned leases with days outstanding and OVERDUE / STALE flags, leases to countersign, renewals to start, leases signed this week, vacant units, open applications | Weekdays 9:00 |
+| **Leasing summary** | Unsigned leases with days outstanding and OVERDUE / STALE flags, leases to countersign, renewals to start, leases verified as fully executed this week, vacant units, open applications | Weekdays 9:00 |
 | **Problem alerts** | AppFolio sign-in expired, sync stuck, the PC silent for a day | Hourly / 6-hourly |
 
 Test mode is on until you turn it off: every email goes only to you, marked `[TEST]`.
