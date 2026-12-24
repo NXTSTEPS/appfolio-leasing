@@ -28,3 +28,6 @@ Thumbs.db
 
 # Release packages (scripts/make_release.ps1)
 dist/
+
+# Agent worktrees and logs (this PC only)
+.claude/worktrees/
