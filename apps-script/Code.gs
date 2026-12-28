@@ -685,6 +685,8 @@ function appendNote_(note, text) { return note ? note + ' | ' + text : text; }
 function trackerRows_(sheet) {
   sheet = sheet || SpreadsheetApp.getActive().getSheetByName(TAB.tracker);
   if (!sheet || sheet.getLastRow() < 2) return [];
+  // An update can add columns; a renewal review may arrive before the next sync widens the tab.
+  if (sheet.getMaxColumns() < TRACKER_HEADERS.length) sheet.insertColumnsAfter(sheet.getMaxColumns(), TRACKER_HEADERS.length - sheet.getMaxColumns());
   return sheet.getRange(2, 1, sheet.getLastRow() - 1, TRACKER_HEADERS.length).getValues();
 }
 
