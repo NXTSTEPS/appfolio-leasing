@@ -2,7 +2,8 @@
  * Signed-lease archive: an add-on file. Code.gs is not changed.
  *
  * Moves a Lease Tracker row to the "Signed Leases" tab only when the lease is
- * really countersigned. Evidence: the row is "Signed" AND AppFolio's lease list
+ * really countersigned. Evidence: the row is "Fully executed" with its verification
+ * recorded (or a hand-typed "Signed" row with no AppFolio lease ID), AND AppFolio's lease list
  * ("Data: Leases") shows that unit with the NEW lease dates (Lease Expires later
  * than the old lease end, or Last Lease Renewal on/after the new lease start).
  * AppFolio updates those only after the countersignature, so a cancelled lease,
@@ -16,7 +17,7 @@ var ARCHIVE = {
   tracker: 'Lease Tracker',
   leases: 'Data: Leases',
   archive: 'Signed Leases',
-  keepDays: 7,   // a Signed row stays this many days so it still appears in the summary's "Signed in the last 7 days"
+  keepDays: 7,   // a finished row stays this many days so it still appears in the summary's "Execution verified in the last 7 days"
   hour: 22       // nightly run, away from the 9 AM bridge sync
 };
 
@@ -61,7 +62,8 @@ function archiveSigned_(move) {
     var lines = [], moveIdx = [];
     for (var i = 1; i < all.length; i++) {
       var r = all[i];
-      if (String(r[col.status]).trim() !== 'Signed') continue;
+      var status = String(r[col.status]).trim();
+      if (status !== 'Signed' && status !== 'Fully executed') continue;
       var unit = String(r[col.unit]);
       var why = arcKeepReason_(r, col, leases, today);
       if (why) { lines.push('KEEP  ' + unit + ': ' + why); continue; }
@@ -73,27 +75,57 @@ function archiveSigned_(move) {
       var arch = ss.getSheetByName(ARCHIVE.archive);
       if (!arch) {
         arch = ss.insertSheet(ARCHIVE.archive);
-        arch.getRange(1, 1, 1, width + 1).setValues([head.concat(['Archived on'])]).setFontWeight('bold');
-        arch.setFrozenRows(1);
       }
-      var out = moveIdx.map(function (k) { return all[k].concat([today]); });
-      arch.getRange(arch.getLastRow() + 1, 1, out.length, width + 1).setValues(out);
+      arcAppend_(arch, head, moveIdx.map(function (k) { return all[k]; }), today);
       // Delete from the bottom up so earlier row numbers stay valid.
       for (var j = moveIdx.length - 1; j >= 0; j--) tracker.deleteRow(moveIdx[j] + 1);
     }
     Logger.log((move ? 'Archive run' : 'PREVIEW (nothing changed)') + ': ' + moveIdx.length + ' row(s) ' +
-               (move ? 'moved to "' + ARCHIVE.archive + '"' : 'would move') + '\n' + (lines.join('\n') || 'No Signed rows.'));
+               (move ? 'moved to "' + ARCHIVE.archive + '"' : 'would move') + '\n' + (lines.join('\n') || 'No finished rows.'));
     return lines;
   } finally {
     lock.releaseLock();
   }
 }
 
+/**
+ * Copies rows into the archive by column name, so a column added to the tracker later
+ * never shifts older archive columns. New columns go at the end of the archive.
+ */
+function arcAppend_(arch, head, rows, today) {
+  var seen = {};
+  var names = head.map(function (h, i) {
+    var name = String(h).trim() || 'Column ' + (i + 1);
+    if (seen[name]) name += ' (' + (i + 1) + ')';
+    seen[name] = true;
+    return name;
+  }).concat(['Archived on']);
+  var last = arch.getLastRow() ? arch.getLastColumn() : 0;
+  var archHead = last ? arch.getRange(1, 1, 1, last).getValues()[0].map(function (h) { return String(h).trim(); }) : [];
+  names.forEach(function (n) { if (archHead.indexOf(n) < 0) archHead.push(n); });
+  var width = archHead.length;
+  if (arch.getMaxColumns() < width) arch.insertColumnsAfter(arch.getMaxColumns(), width - arch.getMaxColumns());
+  if (width > last) {
+    arch.getRange(1, 1, 1, width).setValues([archHead]).setFontWeight('bold');
+    arch.setFrozenRows(1);
+  }
+  var out = rows.map(function (r) {
+    var values = r.concat([today]);
+    var line = archHead.map(function () { return ''; });
+    names.forEach(function (n, i) { line[archHead.indexOf(n)] = values[i]; });
+    return line;
+  });
+  arch.getRange(arch.getLastRow() + 1, 1, out.length, width).setValues(out);
+}
+
 /** Returns '' when the row is confirmed countersigned and old enough to move; otherwise why it stays. */
 function arcKeepReason_(r, col, leases, today) {
   var notes = String(r[col.notes] || '').toLowerCase();
   if (notes.indexOf('month-to-month ended') >= 0) return 'month-to-month that ended (not a countersigned lease)';
-  var signedOn = arcDate_(r[col.signed]);
+  var executed = String(r[col.status]).trim() === 'Fully executed';
+  if (executed && !verifiedLeaseExecution_(r)) return 'marked Fully executed without a matching verification';
+  if (!executed && String(r[C.docId] || '').trim()) return 'AppFolio lease not verified yet (AppFolio Tools > Verify execution for selected lease)';
+  var signedOn = arcDate_(executed ? r[C.verifiedAt] : r[col.signed]);
   if (!signedOn) return 'no "Signed on" date';
   var age = Math.floor((today.getTime() - signedOn.getTime()) / 86400000);
   if (age < ARCHIVE.keepDays) return 'signed ' + age + ' day(s) ago; moves after ' + ARCHIVE.keepDays;
